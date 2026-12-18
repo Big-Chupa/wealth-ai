@@ -20,11 +20,13 @@ body { min-width: 320px; min-height: 100vh; }
   font-weight: 900;
 }
 .workerDetails { display: grid; gap: 2px; }
-.icon { display: inline-block; line-height: 1; font-weight: 700; }
+@font-face { font-family: WealthFeather; src: url("/feather.ttf") format("truetype"); font-display: block; }
+.icon { display: inline-block; line-height: 1; font-family: WealthFeather, sans-serif; }
+.brandLogo { flex: none; }
 .button, .tab { cursor: pointer; }
 .button:enabled:hover, .tab:hover { border-color: #38bdf8; filter: brightness(1.15); }
 .button:disabled { cursor: default; opacity: .45; }
-.tab { border: 1px solid transparent; color: inherit; background: transparent; }
+.tab { border: 1px solid transparent; color: inherit; background: transparent; text-decoration: none; }
 .hero[data-direction="buy"] { background: linear-gradient(135deg, #09271c, #0a1022 72%); }
 .hero[data-direction="sell"] { background: linear-gradient(135deg, #251424, #0a1022 72%); }
 .authDialog {
@@ -49,7 +51,7 @@ body { min-width: 320px; min-height: 100vh; }
 @media (max-width: 600px) {
   .header .brand { font-size: 20px; }
   .header .workerBadge { flex-basis: 100%; }
-  .header .logo { width: 38px; height: 38px; }
+  .header .brandLogo { width: 38px; height: 38px; }
   .toolbar .serverClock { margin-left: 0; }
 }
 .safe {
@@ -298,6 +300,7 @@ body { min-width: 320px; min-height: 100vh; }
 }
 
 .chart {
+  position: relative;
   display: flex;
   flex-direction: row;
   height: 160px;

@@ -55,6 +55,14 @@ npm.cmd run build
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
+The production frontend is a standard website built from `web/index.html`.
+The generated `web/dist` directory contains the HTML, CSS, JavaScript and
+other static assets. Clients open the hosted HTTPS URL and sign in with a
+browser. The website requires no app installation or Expo runtime. It uses
+`/api` on the same origin for live account and dashboard data.
+
+For Vercel frontend hosting, use the [Vercel deployment guide](backend/deploy/VERCEL.md).
+
 Deploy the generated `web/dist` static files to `/var/www/wealth-ai` on the
 separate VPS only after deployment is approved. Caddy serves the site and
 proxies same-origin `/api/*` to the loopback FastAPI listener.

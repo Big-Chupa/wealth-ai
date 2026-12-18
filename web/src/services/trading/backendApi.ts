@@ -101,6 +101,9 @@ export interface DashboardSummary {
       reservations: number;
       reserved_stake: number;
       confirmed_orders: number;
+      wins: number;
+      losses: number;
+      settled_profit_loss: number | null;
     } | null;
   };
   performance_periods?: { today: number | null; last_7_days: number | null; last_30_days: number | null };

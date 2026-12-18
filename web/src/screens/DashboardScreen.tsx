@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Icon } from '../components/common/Icon';
+import { BrandLogo } from '../components/common/BrandLogo';
 import { AuthPromptModal } from '../components/common/AuthPromptModal';
 import { COLORS } from '../theme/colors';
 import { APP_CONFIG } from '../config/env';
@@ -11,6 +12,17 @@ import { createLiveStreamService, type ConnectionStatus } from '../services/trad
 
 const PANELS = ['Overview', 'Signals', 'Trades', 'System', 'Risk', 'Telegram'] as const;
 type Panel = typeof PANELS[number];
+const PANEL_HASHES: Record<Panel, string> = {
+  Overview: '#dashboard', Signals: '#signals', Trades: '#trades', System: '#system', Risk: '#risk', Telegram: '#telegram',
+};
+
+function panelFromLocation(): Panel {
+  return PANELS.find((item) => PANEL_HASHES[item] === window.location.hash) ?? 'Overview';
+}
+
+function openPanel(panel: Panel) {
+  window.location.hash = PANEL_HASHES[panel];
+}
 const NAV_ICONS = ['grid', 'activity', 'list', 'server', 'shield', 'send'] as const;
 const READ_ONLY_PREVIEW = APP_CONFIG.readOnlyPreview;
 type Report = { kind: 'system' | 'signal'; id?: string };
@@ -130,7 +142,7 @@ export const DashboardScreen: React.FC = () => {
   const [pair, setPair] = useState<string | null>(null);
   const [expiry, setExpiry] = useState<number | null>(null);
   const [filterMenu, setFilterMenu] = useState<'pair' | 'expiry' | null>(null);
-  const [panel, setPanel] = useState<Panel>('Overview');
+  const [panel, setPanel] = useState(panelFromLocation);
   const [data, setData] = useState<Snapshot | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const pending = useRef(false);
@@ -149,6 +161,18 @@ export const DashboardScreen: React.FC = () => {
   const [confirmStop, setConfirmStop] = useState(false);
   const [confirmClear, setConfirmClear] = useState(false);
   const [now, setNow] = useState(() => Date.now() / 1000);
+
+  useEffect(() => {
+    const onNavigation = () => {
+      setPanel(panelFromLocation());
+      setReport(null);
+      setFilterMenu(null);
+      setConfirmStop(false);
+      setConfirmClear(false);
+    };
+    window.addEventListener('hashchange', onNavigation);
+    return () => window.removeEventListener('hashchange', onNavigation);
+  }, []);
 
   const refresh = useCallback(async () => {
     const revision = ++refreshRevision.current;
@@ -358,6 +382,7 @@ export const DashboardScreen: React.FC = () => {
           <Detail label="Trading state" value={workerLabel} />
           <Detail label="Last successful worker tick" value={timestamp(worker?.last_successful_tick_ts)} />
           <Detail label="Training balance verification" value={summary.training_verified ? 'Fresh' : 'Stale or unverified'} />
+          <Detail label="Verified account type" value={summary.account_type ?? 'Unverified'} />
           <Detail label="Last training balance check" value={timestamp(summary.last_training_check_ts)} />
           <Detail label="Strategy" value={summary.strategy.name} />
           <Detail label="Timeframes" value={timeframes} />
@@ -407,6 +432,10 @@ export const DashboardScreen: React.FC = () => {
           {automatic?.enabled ? <>
             <Detail label="Training session" value={automatic.session?.name ?? 'Between sessions'} />
             <Detail label="Confirmed orders / session target" value={(automatic.session?.confirmed_orders ?? 'N/A') + ' / ' + automatic.target} />
+            {automatic.session && <>
+              <Detail label="Session settled wins / losses" value={automatic.session.wins + ' / ' + automatic.session.losses} />
+              <Detail label="Session settled P/L" value={money(automatic.session.settled_profit_loss)} />
+            </>}
             <Detail label="Reserved order slots / ceiling" value={(automatic.session?.reservations ?? 'N/A') + ' / ' + automatic.max_orders} />
             <Detail label="Reserved stake / session ceiling" value={money(automatic.session?.reserved_stake) + ' / ' + money(automatic.max_stake)} />
           </> : <>
@@ -541,13 +570,15 @@ export const DashboardScreen: React.FC = () => {
                   <span className="muted">{clock(item.slot_ts)}</span>
                 </div>)}
                 {!matchingSignals.length && <span className="muted">No matching signals</span>}
-                <Action label="Signal history" onPress={() => setPanel('Signals')} />
+                <Action label="Signal history" onPress={() => openPanel('Signals')} />
               </Card>
               <Card title="Performance summary">
                 <Detail label="Today · settled P/L" value={money(periods?.today)} />
                 <Detail label="Last 7 days" value={money(periods?.last_7_days)} />
                 <Detail label="Last 30 days" value={money(periods?.last_30_days)} />
                 <Detail label="Open or unresolved" value={performance.unresolved_trades} />
+                <Detail label={`Wins / losses · ${performance.days} days`}
+                  value={performance.wins + ' / ' + performance.losses} />
               </Card>
             </div>
           </div>
@@ -576,7 +607,7 @@ export const DashboardScreen: React.FC = () => {
     <div className="safe">
       <div className="root">
         <header className="header">
-          <span className="logo" aria-hidden="true">W</span>
+          <BrandLogo />
           <div className="brandStack">
             <span className="brand">WEALTH <span className="good">AI SYSTEM</span></span>
             <span className="muted">IQ Option signal terminal</span>
@@ -590,10 +621,10 @@ export const DashboardScreen: React.FC = () => {
         <div className={["workspace", "workspaceWide"].filter(Boolean).join(" ")}>
           <nav className="navigation rail" aria-label="Dashboard sections">
             {PANELS.map((item, index) => (
-              <button key={item} onClick={() => { setPanel(item); setReport(null); setFilterMenu(null); setConfirmStop(false); setConfirmClear(false); }} type="button" aria-current={item === panel ? "page" : undefined} className={["tab", "railTab", item === panel && "selectedTab"].filter(Boolean).join(" ")}>
+              <a key={item} href={PANEL_HASHES[item]} aria-current={item === panel ? "page" : undefined} className={["tab", "railTab", item === panel && "selectedTab"].filter(Boolean).join(" ")}>
                 <Icon name={NAV_ICONS[index]} color={COLORS.textPrimary} size={18} />
                 <span className="buttonText">{item === 'Overview' ? 'Dashboard' : item}</span>
-              </button>
+              </a>
             ))}
           </nav>
           <main className="scroll content wide" id="dashboard-content">
@@ -630,7 +661,7 @@ export const DashboardScreen: React.FC = () => {
             {summary?.manual_scan_available && <Action label="Run strategy scan" disabled={!!busy || !scanOpen}
               onPress={() => void run('Scanning genuine market data', async () => {
                 const result = await backendApi.scan();
-                if (result.signal) setPanel('Signals');
+                if (result.signal) openPanel('Signals');
                 return result.message;
               })} />}
           </div>}
