@@ -1,0 +1,22 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "services": {
+    "web": {
+      "root": "web",
+      "framework": "vite",
+      "installCommand": "npm ci",
+      "buildCommand": "npm run build",
+      "outputDirectory": "dist"
+    },
+    "gateway": {
+      "root": "gateway",
+      "framework": "fastapi",
+      "entrypoint": "main:app"
+    }
+  },
+  "rewrites": [
+    { "source": "/api", "destination": { "service": "gateway" } },
+    { "source": "/api/(.*)", "destination": { "service": "gateway" } },
+    { "source": "/(.*)", "destination": { "service": "web" } }
+  ]
+}

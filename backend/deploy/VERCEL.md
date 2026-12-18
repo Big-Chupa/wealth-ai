@@ -1,6 +1,29 @@
 # Wealth AI on Vercel
 
-## 1. Deploy the website
+## Services project
+
+For the Vercel **Services** preset, use the repository root as the project
+root. The root `vercel.json` builds `web` and the stateless `gateway`.
+Browser requests to `/api` and `/api/*` go to the gateway. All other
+requests go to the website. The website uses the same relative `/api` URL
+as before and does not need a build-time backend URL.
+
+For deployments approved to reach the separate backend, set the server-side
+`WEALTH_AI_UPSTREAM_ORIGIN` variable in Vercel. Only the gateway reads it at
+runtime. Use a trusted HTTPS origin without a path. The gateway forwards
+only the routes in the Caddy allowlist and
+preserves the `/api` prefix for the upstream Caddy proxy. Until configured,
+allowed API routes return an explicit 503. Configure dashboard authentication
+on the upstream backend before connecting the gateway. The trading engine,
+scheduler, secrets and SQLite stay on the always-on host.
+
+The browser and the gateway do not call any private Vercel service. There
+are no Vercel service bindings. Test from the repository root with
+`vercel dev` when the Services-enabled CLI is available, keeping the
+upstream unset or using a dedicated test API. On the deployed URL, check
+cookie login, streaming or polling, and gateway/edge request timeouts.
+
+## 1. Deploy the website as a single Vite project
 
 Import `Big-Chupa/wealth-ai` from GitHub in Vercel after approving the GitHub
 integration. Grant repository access only to this project. Use these settings:
