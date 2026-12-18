@@ -16,7 +16,9 @@ WRITE_ROUTES = frozenset({
     "auth/login", "auth/logout", "training/stop", "training/stop/clear",
     "market-data/check", "demo-test/verify", "telegram/report",
 })
-REQUEST_HEADERS = {"accept", "content-type", "cookie", "origin", "last-event-id"}
+REQUEST_HEADERS = {
+    "accept", "content-type", "cookie", "origin", "last-event-id", "x-wealth-ai-web",
+}
 RESPONSE_HEADERS = {"content-type", "set-cookie", "retry-after", "www-authenticate"}
 
 
