@@ -1,0 +1,16 @@
+# Replace api.example.com with the hostname for the separate VPS.
+api.example.com {
+    header Cache-Control "no-store"
+    header X-Content-Type-Options "nosniff"
+
+    @homepage {
+        method GET HEAD
+        path /
+    }
+    handle @homepage {
+        respond "Wealth AI HTTPS endpoint. The application API has not been deployed." 200
+    }
+    handle {
+        respond "Wealth AI API unavailable." 503
+    }
+}

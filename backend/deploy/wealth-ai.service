@@ -1,0 +1,29 @@
+[Unit]
+Description=Wealth AI demo trading backend
+After=network-online.target systemd-timesyncd.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=wealth-ai
+Group=wealth-ai
+WorkingDirectory=/opt/wealth-ai/backend
+EnvironmentFile=/etc/wealth-ai/backend.env
+Environment=PYTHON_DOTENV_DISABLED=1
+ExecStart=/usr/bin/env WEALTH_AI_DB_PROFILE=production /opt/wealth-ai/backend/.venv/bin/python /opt/wealth-ai/backend/server.py
+Restart=on-failure
+RestartSec=3
+UMask=0077
+LogsDirectory=wealth-ai
+StateDirectory=wealth-ai
+StateDirectoryMode=0700
+StandardOutput=append:/var/log/wealth-ai/server.log
+StandardError=append:/var/log/wealth-ai/server.err.log
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/wealth-ai/backend/wealth_ai.lock
+
+[Install]
+WantedBy=multi-user.target

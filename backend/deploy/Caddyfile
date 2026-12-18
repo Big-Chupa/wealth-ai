@@ -1,0 +1,25 @@
+https://{$WEALTH_AI_API_DOMAIN} {
+    header {
+        Strict-Transport-Security "max-age=31536000"
+        X-Content-Type-Options "nosniff"
+    }
+    handle_path /api/* {
+        header Cache-Control "no-store"
+        @client_get {
+            method GET HEAD
+            path /health /dashboard/summary /signals/latest /training/slots /trades /telegram/status /stream
+        }
+        @client_post {
+            method POST
+            path /auth/login /auth/logout /training/stop /training/stop/clear /market-data/check /demo-test/verify /telegram/report
+        }
+        reverse_proxy @client_get 127.0.0.1:8099
+        reverse_proxy @client_post 127.0.0.1:8099
+        respond 404
+    }
+    handle {
+        root * /var/www/wealth-ai
+        try_files {path} /index.html
+        file_server
+    }
+}

@@ -1,0 +1,16 @@
+[Unit]
+Description=Verify an online backup of the Wealth AI database
+
+[Service]
+Type=oneshot
+User=wealth-ai
+Group=wealth-ai
+EnvironmentFile=/etc/wealth-ai/backend.env
+ExecStart=/opt/wealth-ai/backend/.venv/bin/python /opt/wealth-ai/backend/deploy/backup_sqlite.py ${OWN_DB_PATH} --directory /var/lib/wealth-ai/backups
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+StateDirectory=wealth-ai wealth-ai/backups
+StateDirectoryMode=0700
