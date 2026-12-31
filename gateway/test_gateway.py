@@ -14,6 +14,8 @@ def test_unconfigured_gateway_and_excluded_routes(monkeypatch):
         assert response.headers["cache-control"] == "no-store"
         assert browser.post("/api/demo-test/execute").status_code == 404
         assert browser.post("/api/signals/scan").status_code == 404
+        assert browser.post("/api/training/settings", json={"setting": "stake", "amount": 8}).status_code == 503
+        assert browser.get("/api/training/settings").status_code == 404
         assert browser.get("/api/auth/login").status_code == 404
 
 

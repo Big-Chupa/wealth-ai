@@ -6,6 +6,7 @@ import os
 import sys
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -24,6 +25,10 @@ from rate_limiter import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+class SignalMarketUnavailable(RuntimeError):
+    """Market data cannot support a signal-only evaluation."""
 
 
 def _filter_blitz_assets(
@@ -250,15 +255,68 @@ def check_market_data(
     return result
 
 
+def _prefetch_signal_candles(client: Any, assets: List[Dict[str, Any]]) -> Dict[Any, Dict[int, tuple]]:
+    """Read independent candle series concurrently before ranking the same candidates."""
+    from follower_runner import validate_market_candle_series
+
+    requests = [
+        (asset["asset_id"], size)
+        for asset in assets if asset.get("asset_id") is not None
+        for size in (60, 300, 900)
+    ]
+    def read_series(asset_id: Any, size: int) -> tuple:
+        raw = client.call("get_candles", {"asset_id": asset_id, "size": size, "count": 300})
+        validated = validate_market_candle_series(raw, size)
+        rows = raw.get("candles", []) if isinstance(raw, dict) else raw
+        full_history = CandleCache.sanitize_closed(rows, size, verify_integrity=True) if size == 60 else validated
+        return validated, full_history
+
+    collected: Dict[Any, Dict[int, tuple]] = {}
+    with ThreadPoolExecutor(max_workers=6, thread_name_prefix="signal-candles") as readers:
+        pending = [
+            (asset_id, size, readers.submit(read_series, asset_id, size))
+            for asset_id, size in requests
+        ]
+        for asset_id, size, request in pending:
+            try:
+                candles = request.result()
+            except Exception as exc:
+                logger.info("Signal-only candle read could not be validated (%ss; %s).", size, type(exc).__name__)
+            else:
+                collected.setdefault(asset_id, {})[size] = candles
+    return collected
+
+
+class _SignalCandleSnapshot:
+    """Keep strategy scoring on the same strictly validated one-minute snapshot."""
+
+    def __init__(self, candles: Dict[int, Any]):
+        self.candles = candles
+
+    def call(self, name: str, arguments: dict) -> dict:
+        if name != "get_candles" or arguments["size"] not in self.candles:
+            raise ValueError("Strategy requested data outside the validated scan snapshot.")
+        series = self.candles[arguments["size"]][-arguments["count"]:]
+        return {"candles": [
+            {"from": datetime.fromtimestamp(start, tz=WAT_TZ).isoformat(),
+             "open": opening, "max": high, "min": low, "close": close}
+            for start, opening, high, low, close in series
+        ]}
+
+
 def scan(
     slot_ts: int,
     mcp_client: Any = None,
     stake_plan: Optional[List[float]] = None,
     *,
     raise_on_broker_failure: bool = False,
+    signal_only: bool = False,
+    diagnostic: bool = False,
 ) -> Optional[Dict[str, Any]]:
     """Evaluate one valid WAT slot using the existing strategy and confluence checks."""
-    if not is_valid_slot(slot_ts):
+    if diagnostic and not signal_only:
+        raise ValueError('Diagnostic scans must be signal-only.')
+    if not diagnostic and not is_valid_slot(slot_ts):
         SIGNAL_BUS.publish(
             {"type": "skipped", "slot_ts": slot_ts, "reason": "Not a configured signal slot."}
         )
@@ -275,6 +333,8 @@ def scan(
     entry_ts = slot_ts + 60
     night_mode = is_night_session(slot_ts)
 
+    if signal_only and (mcp_client is None or stake_plan is not None or not raise_on_broker_failure):
+        raise ValueError("Signal-only scans require a strict market-data client and no stake plan.")
     if mcp_client is None:
         mcp_url = os.getenv("IQ_MCP_URL", "https://blitz-options.mcp.iqoption.com")
         mcp_token = os.getenv("IQ_MCP_TOKEN") or os.getenv("IQ_TOKEN", "")
@@ -288,15 +348,21 @@ def scan(
             raise ValueError("MCP list_assets response did not contain an asset list.")
     except Exception as exc:
         logger.warning("Could not retrieve assets for slot %s (%s).", hm, type(exc).__name__)
+        if signal_only:
+            raise SignalMarketUnavailable("Broker asset list unavailable.") from None
         if raise_on_broker_failure:
             raise RuntimeError("Broker asset retrieval failed.") from None
         _publish_no_signal(slot_ts, f"Asset list unavailable ({type(exc).__name__}).")
         return None
 
     eligible_assets = _filter_blitz_assets(assets, own_signals.PAIRS)
+    if signal_only and not eligible_assets:
+        raise SignalMarketUnavailable("No open strategy assets with supported expiry.")
+    candle_snapshot = _prefetch_signal_candles(client, eligible_assets) if signal_only else {}
     passing: List[Dict[str, Any]] = []
     market_evaluations = 0
     detected = 0
+    strategy_errors = 0
     rejections: Counter[str] = Counter()
 
     for asset in eligible_assets:
@@ -306,18 +372,28 @@ def scan(
         if asset_id is None:
             logger.warning("Skipping asset %s without an asset_id.", pair)
             continue
+        if signal_only and len(candle_snapshot.get(asset_id, {})) != 3:
+            continue
 
+        market_ready = False
         try:
             validated_candles = {}
-            for timeframe in (60, 300, 900):
-                raw = client.call(
-                    "get_candles",
-                    {"asset_id": asset_id, "size": timeframe, "count": 300},
-                )
-                if raise_on_broker_failure:
-                    validated_candles[timeframe] = validate_market_candle_series(raw, timeframe)
+            if signal_only:
+                validated_candles = {size: entry[0] for size, entry in candle_snapshot[asset_id].items()}
+            else:
+                for timeframe in (60, 300, 900):
+                    raw = client.call(
+                        "get_candles",
+                        {"asset_id": asset_id, "size": timeframe, "count": 300},
+                    )
+                    if raise_on_broker_failure:
+                        validated_candles[timeframe] = validate_market_candle_series(raw, timeframe)
 
-            scored = own_signals.score_pair(client, asset, entry_ts)
+            market_ready = True
+            strategy_client = (
+                _SignalCandleSnapshot({60: candle_snapshot[asset_id][60][1]}) if signal_only else client
+            )
+            scored = own_signals.score_pair(strategy_client, asset, entry_ts)
             market_evaluations += 1
             if not scored:
                 continue
@@ -370,6 +446,16 @@ def scan(
                 )
                 continue
 
+            series = validated_candles.get(60) or SHARED_CANDLE_CACHE.get(asset_id, 60)
+            if signal_only:
+                series = candle_snapshot[asset_id][60][1]
+            observed_ts = time.time() if diagnostic else min(time.time(), entry_ts)
+            ema_result = own_signals.ema_confirmation(series, direction, observed_ts=observed_ts)
+            db_manager.record_ema_check(slot_ts, pair, direction, ema_result, observed_ts)
+            if not ema_result["passed"]:
+                rejections[ema_result["reason"]] += 1
+                continue
+
             side = 1 if direction == "BUY" else -1
             votes, reasons = confluence.votes(closed_1m, side)
             agree_count, against_count = confluence.summary(votes)
@@ -381,7 +467,8 @@ def scan(
 
             if blocked_checks:
                 rejections["Mandatory check failed: " + " and ".join(blocked_checks)] += 1
-                db_manager.record_conf_candidate(day, hm, pair, direction, votes, taken=0)
+                if not signal_only:
+                    db_manager.record_conf_candidate(day, hm, pair, direction, votes, taken=0)
                 SIGNAL_BUS.publish(
                     {
                         "type": "skipped",
@@ -403,6 +490,7 @@ def scan(
                     "score": score,
                     "move_atr": float(scored.get("move_atr", 0.0)),
                     "checks": checks,
+                    "ema_confirmation": ema_result,
                     "votes": votes,
                     "reasons": reasons,
                     "agree": agree_count,
@@ -415,17 +503,24 @@ def scan(
                 }
             )
         except Exception as exc:
+            if market_ready:
+                strategy_errors += 1
             if candidate_detected:
                 rejections["Evaluation interrupted"] += 1
             logger.warning("Skipping %s after failed market evaluation (%s).", pair, type(exc).__name__)
 
-    if raise_on_broker_failure and (market_evaluations or not eligible_assets):
+    if raise_on_broker_failure and not signal_only and (market_evaluations or not eligible_assets):
         db_manager.record_training_scan_metrics(slot_ts, detected, len(passing), dict(rejections))
 
     if not passing:
+        if signal_only and strategy_errors:
+            raise RuntimeError("A strategy evaluation was interrupted.")
+        if signal_only and not market_evaluations:
+            raise SignalMarketUnavailable("No asset had usable closed candles for strategy evaluation.")
         if raise_on_broker_failure and eligible_assets and not market_evaluations:
             raise RuntimeError("No asset had usable candle data for the strategy.")
-        _publish_no_signal(slot_ts, "No pair passed strategy, verification, and quality checks.")
+        if not signal_only:
+            _publish_no_signal(slot_ts, "No pair passed strategy, verification, and quality checks.")
         return None
 
     passing.sort(
@@ -439,7 +534,7 @@ def scan(
     )
     winner = passing[0]
 
-    for candidate in passing:
+    for candidate in (() if signal_only else passing):
         db_manager.record_conf_candidate(
             day,
             hm,
@@ -449,17 +544,15 @@ def scan(
             taken=int(candidate is winner),
         )
 
-    db_manager.record_gen_slot(
-        day,
-        hm,
-        winner["pair"],
-        winner["direction"],
-        score=winner["score"],
-        move_atr=winner["move_atr"],
-    )
+    if not signal_only:
+        db_manager.record_gen_slot(
+            day, hm, winner["pair"], winner["direction"], score=winner["score"], move_atr=winner["move_atr"],
+        )
 
     pair_id = "".join(character for character in winner["pair"] if character.isalnum())
     signal_id = f"{slot_wat.strftime('%Y-%m-%dT%H:%M')}-{pair_id}"
+    if signal_only:
+        signal_id = f"analysis-{signal_id}"
     expiry_seconds = winner["expiry_min"] * 60
     event: Dict[str, Any] = {
         "type": "signal",
@@ -473,6 +566,7 @@ def scan(
         "martingale_ts": [entry_ts + expiry_seconds, entry_ts + 2 * expiry_seconds],
         "score": winner["score"],
         "checks": winner["checks"],
+        "ema_confirmation": winner["ema_confirmation"],
         "candles_1m": winner["candles_1m"],
         "quality": {
             "agree": winner["agree"],
@@ -482,6 +576,17 @@ def scan(
         },
         "paper": os.getenv("PAPER", "1").strip() != "0",
     }
+    if signal_only:
+        event.update(
+            paper=True, signal_only=True, generated_ts=int(time.time()), timeframes=[1, 5, 15],
+            asset_name=winner["asset"].get("name") or winner["pair"],
+        )
+        if diagnostic:
+            event["diagnostic"] = True
+            return event
+        db_manager.record_signal_event(event, signal_only_slot=slot_ts)
+        SIGNAL_BUS.publish(event)
+        return event
     if stake_plan is not None:
         event["stake_plan"] = list(stake_plan)
     if event["paper"]:

@@ -11,7 +11,7 @@ https://{$WEALTH_AI_API_DOMAIN} {
         }
         @client_post {
             method POST
-            path /auth/login /auth/logout /training/stop /training/stop/clear /market-data/check /demo-test/verify /telegram/report
+            path /auth/login /auth/logout /training/stop /training/stop/clear /training/settings /market-data/check /demo-test/verify /telegram/report
         }
         reverse_proxy @client_get 127.0.0.1:8099
         reverse_proxy @client_post 127.0.0.1:8099

@@ -6,7 +6,7 @@ import { COLORS } from '../theme/colors';
 import { APP_CONFIG } from '../config/env';
 import { backendApi, getErrorMessage, isUnauthorizedError } from '../services/trading/backendApi';
 import type {
-  BackendHealth, DashboardSummary, RecordedSignal, RecordedTrade, TelegramStatus, TrainingSlot,
+  BackendHealth, DashboardSummary, ExecutionSetting, RecordedSignal, RecordedTrade, TelegramStatus, TrainingSlot,
 } from '../services/trading/backendApi';
 import { createLiveStreamService, type ConnectionStatus } from '../services/trading/liveStreamService';
 
@@ -116,7 +116,7 @@ function Signal({ signal, strategy, now }: { signal: RecordedSignal; strategy: D
   return (
     <Card title={signal.pair}>
       <span className={["direction", signal.direction === 'BUY' ? "good" : "bad"].filter(Boolean).join(" ")}>
-        {signal.direction} · {signal.paper ? 'PAPER' : 'DEMO'}
+        {signal.direction} · {signal.signal_only ? 'SIGNAL ONLY' : signal.paper ? 'PAPER' : 'DEMO'}
       </span>
       <Detail label="Validity" value={signalValidity(signal, now)} />
       <Detail label="Signal slot" value={timestamp(signal.slot_ts)} />
@@ -125,6 +125,9 @@ function Signal({ signal, strategy, now }: { signal: RecordedSignal; strategy: D
       <Detail label="Timeframes" value={strategy.timeframes.map((size) => size + 'm').join(' · ')} />
       <Detail label="Strategy" value={strategy.name} />
       <Detail label="Recorded" value="Yes" />
+      <Detail label="EMA 9/21" value={signal.ema_confirmation?.passed
+        ? (`Confirmed · ${signal.ema_confirmation.ema9?.toFixed(6)} / ${signal.ema_confirmation.ema21?.toFixed(6)}`)
+        : signal.ema_confirmation ? 'Failed' : 'Unavailable'} />
       {signal.quality && (
         <>
           <Detail label="Confluence" value={signal.quality.agree + ' for / ' + signal.quality.against + ' against'} />
@@ -370,31 +373,83 @@ export const DashboardScreen: React.FC = () => {
             <Detail label="Settled P/L" value={money(trade.order_status === 'SETTLED' && trade.position_id ? trade.profit : null)} />
           </Card>
         )) : <Card title="Trade history"><span className="muted">No demo orders or reservations have been recorded. Paper signals appear in Signal history.</span></Card>;
-      case 'System':
+      case 'System': {
+        const scanner = summary.signal_scanner;
         return <Card title="System health">
           <Detail label="Backend" value={health.status === 'ok' ? 'Healthy' : 'Degraded'} />
           <Detail label="NTP clock" value={health.ntp_ok ? 'Synchronized' : health.ntp_error ?? 'Unsynchronized'} />
-          <Detail label="Market data" value={summary.market_verified ? 'Verified' : 'Stale or unverified'} />
+          <Detail label="Signal scanner" value={scanner?.status ?? 'Unavailable'} />
+          <Detail label="Scanner market data" value={scanner?.market_data === 'verified' ? 'Verified by recent scan' : 'Stale or unverified'} />
+          <Detail label="Last successful scan" value={timestamp(scanner?.last_successful_scan_ts)} />
+          <Detail label="Last failed scan" value={timestamp(scanner?.last_failed_scan_ts)} />
+          {scanner?.last_issue && <Detail label="Last scan issue" value={scanner.last_issue.reason} />}
+          <Detail label="Signal-only Telegram" value={scanner?.telegram_delivery?.status ?? (scanner?.telegram_configured ? 'Configured; no delivery recorded' : 'Unavailable or unconfigured')} />
+          <Detail label="Execution market check" value={summary.market_verified ? 'Verified' : 'Stale or unverified'} />
           <Detail label="Last successful market check" value={timestamp(summary.last_market_success_ts)} />
           <Detail label="Background workers" value={health.background_workers_enabled ? 'Enabled' : 'Disabled'} />
           <Detail label="Automatic TRAINING" value={automatic?.enabled ? 'Enabled' : 'Disabled'} />
-          <Detail label="Worker" value={worker ? `${worker.status} · ${worker.phase}` : 'Unavailable'} />
+          <Detail label="Execution worker" value={worker ? `${worker.status} · ${worker.phase}` : 'Unavailable'} />
           <Detail label="Trading state" value={workerLabel} />
           <Detail label="Last successful worker tick" value={timestamp(worker?.last_successful_tick_ts)} />
           <Detail label="Training balance verification" value={summary.training_verified ? 'Fresh' : 'Stale or unverified'} />
           <Detail label="Verified account type" value={summary.account_type ?? 'Unverified'} />
           <Detail label="Last training balance check" value={timestamp(summary.last_training_check_ts)} />
           <Detail label="Strategy" value={summary.strategy.name} />
+          <Detail label="Latest EMA 9/21 check" value={summary.latest_ema_check
+            ? summary.latest_ema_check.pair + (summary.latest_ema_check.passed ? ' confirmed' : ' rejected')
+            : 'No evaluation recorded'} />
           <Detail label="Timeframes" value={timeframes} />
           <Detail label="Next scan opens" value={timestamp(nextScan)} />
           <Detail label="Next planned entry" value={timestamp(nextEntry)} />
         </Card>;
+      }
       case 'Risk':
-        return <Card title="Risk & execution">
+        return <>
+        {summary.execution_policy && <Card title="Trading settings">
+          {!showOperatorControls && <span className="muted">Editing requires operator access.</span>}
+          {([
+            {key: 'stake', label: 'Base stake', value: summary.execution_policy.stake, max: automatic?.max_order_stake ?? 10},
+            {key: 'daily_profit_target', label: 'Daily profit target', value: summary.execution_policy.target, max: 1000000},
+          ] satisfies {key: ExecutionSetting; label: string; value: number; max: number}[]).map(({key, label, value, max}) =>
+            <form className="tradingSetting" key={key} onSubmit={(event) => {
+              event.preventDefault();
+              const form = event.currentTarget;
+              const amount = Number(new FormData(form).get('amount'));
+              void run('Saving ' + label.toLowerCase(), async () => {
+                const saved = await backendApi.saveExecutionSetting(key, amount);
+                form.reset();
+                return label + ' saved at ' + money(saved.amount) + '.';
+              });
+            }}>
+              <label htmlFor={key}>{label} (USD)</label>
+              <span className="muted">Current {money(value)}</span>
+              {showOperatorControls && <div className="actions">
+                <input id={key} name="amount" type="number" min="0.01" max={max} step="0.01"
+                  placeholder={value.toFixed(2)} required disabled={actionDisabled} />
+                <button className="button buttonText" type="submit" disabled={actionDisabled}>
+                  Save {label.toLowerCase()}
+                </button>
+              </div>}
+            </form>
+          )}
+          <Detail label="Maximum stake per TRAINING order" value={money(automatic?.max_order_stake)} />
+          <Detail label="Session limits" value={automatic ? money(automatic.max_stake) + ' / ' + automatic.max_orders + ' orders' : 'Unavailable'} />
+        </Card>}
+        <Card title="Risk & execution">
           <Detail label="Mode" value={mode} />
           <Detail label="Automatic TRAINING execution" value={automatic?.enabled ? 'Enabled' : 'Disabled'} />
           {!automatic?.enabled && <Detail label="One-shot demo execution" value={risk.demo_test_enabled ? 'Enabled' : 'Disabled'} />}
           <Detail label="Emergency stop" value={risk.emergency_stopped ? 'Active' : 'Inactive'} />
+          {summary.execution_policy && <>
+            <Detail label="Execution windows" value="09:00–10:00 and 15:00–16:00 WAT" />
+            <Detail label="Active execution window" value={summary.execution_policy.active?.name ?? 'Closed'} />
+            <Detail label="Next execution window" value={timestamp(summary.execution_policy.next.start_ts)} />
+            <Detail label="Daily profit target" value={money(summary.execution_policy.target)} />
+            <Detail label="Realised daily profit" value={summary.execution_policy.profit_complete ? money(summary.execution_policy.realised_profit) : 'Incomplete settlements'} />
+            <Detail label="Daily profit protection" value={summary.execution_policy.target_reached ? 'DAILY PROFIT TARGET REACHED' : 'Active'} />
+            <Detail label="Operator pause" value={summary.execution_policy.paused ? 'Active' : 'Inactive'} />
+            <Detail label="Configured stake" value={money(summary.execution_policy.stake)} />
+          </>}
           {showOperatorControls && automatic?.enabled && !risk.emergency_stopped && (
             <div className="actions">
               <Action label={confirmStop ? 'Confirm stop' : 'Stop automatic training'} disabled={!!busy || !connected}
@@ -449,7 +504,7 @@ export const DashboardScreen: React.FC = () => {
             : 'N/A · verify training account'} />
           {!automatic?.enabled && <Detail label="Daily risk available" value={risk.daily_risk_available ? 'Yes' : 'No or unverified'} />}
           {!automatic?.enabled && risk.blockers.map((blocker) => <span key={blocker} className="muted">{blocker}</span>)}
-        </Card>;
+        </Card></>;
       case 'Telegram': {
         const configuration = data.telegram.configuration;
         const configured = Object.values(configuration).every(Boolean);
@@ -529,7 +584,7 @@ export const DashboardScreen: React.FC = () => {
                       {featured && <>
                         <span className="muted">{signalValidity(featured, serverNow)}</span>
                         <Detail label="Planned entry" value={clock(featured.entry_ts) + ' WAT'} />
-                        <Detail label="Expiry / mode" value={featured.expiry_min + ' min · ' + (featured.paper ? 'PAPER' : 'TRAINING')} />
+                        <Detail label="Expiry / mode" value={featured.expiry_min + ' min · ' + (featured.signal_only ? 'SIGNAL ONLY' : featured.paper ? 'PAPER' : 'TRAINING')} />
                       </>}
                     </div>
                   </div>

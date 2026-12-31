@@ -32,7 +32,7 @@ from db_manager import (  # noqa: E402
     get_today_summary,
     init_own_database,
 )
-from engine import check_market_data, scan  # noqa: E402
+from engine import SignalMarketUnavailable, check_market_data, scan  # noqa: E402
 from event_bus import SIGNAL_BUS  # noqa: E402
 from follower_runner import (  # noqa: E402
     CONTROL_STATE,
@@ -62,7 +62,11 @@ from training_policy import (  # noqa: E402
     training_scheduling_enabled,
     training_session_at,
 )
+from execution_policy import change_setting, same_execution_window, snapshot as execution_snapshot
+from training_policy import execution_session_at
+from signal_only import MarketDataClient, scanner_status  # noqa: E402
 from training_scheduler import ScheduledScanSkipped, run_training_sessions  # noqa: E402
+from training_notifications import run_training_notifications  # noqa: E402
 from training_worker_status import TRAINING_WORKER_HEARTBEAT  # noqa: E402
 
 logger = logging.getLogger(__name__)
@@ -270,7 +274,70 @@ def _run_demo_test(signal: Dict[str, Any]) -> None:
             logger.exception("Could not finalize demo-test state for signal %s.", signal_id)
 
 
-tg_bridge = TelegramBridge(manual_scan_callback=_manual_scan)
+_telegram_scan_lock = threading.Lock()
+
+
+def _telegram_scan() -> dict | None:
+    if not _telegram_scan_lock.acquire(blocking=False):
+        raise RuntimeError("Another Telegram scan is running.")
+    now = int(time.time())
+    key = f"telegram_scan:{now // 60}"
+    try:
+        if not db_manager.claim_scan_audit(key, now):
+            raise RuntimeError("A Telegram analysis already ran this minute.")
+        try:
+            result = scan(now - now % 60, mcp_client=MarketDataClient(create_mcp_client(), client_factory=create_mcp_client),
+                          raise_on_broker_failure=True, signal_only=True, diagnostic=True)
+        except SignalMarketUnavailable:
+            db_manager.record_scan_audit(key, "BLOCKED", now)
+            raise
+        except Exception:
+            db_manager.record_scan_audit(key, "FAILED", now)
+            raise
+        db_manager.record_scan_audit(key, "QUALIFIED" if result else "NO_SIGNAL", now, result)
+        return result
+    finally:
+        _telegram_scan_lock.release()
+
+
+def _telegram_resume_blocker() -> str | None:
+    if os.getenv("PAPER", "1") != "0" or not training_scheduling_enabled():
+        return "Automatic TRAINING execution is disabled."
+    if db_manager.read_emergency_stop() or CONTROL_STATE.get_halt_state()["emergency_stopped"]:
+        return "Emergency stop is active."
+    state = execution_snapshot()
+    if state["active"] is None or state["target_reached"] or not state["profit_complete"]:
+        return "The active window or daily profit protection does not permit execution."
+    if not _refresh_clock():
+        return "Clock verification failed."
+    verification = _refresh_demo_verification()
+    if not verification["market_data"]["ok"] or not verification["training_balance_verified"]:
+        return "Market data or TRAINING account could not be verified."
+    with _probe_lock:
+        balance = _last_account_balance_amount
+    from follower_runner import _today_realized_loss
+
+    session = execution_session_at(time.time())
+    if session is None or db_manager.read_emergency_stop():
+        return "The execution window has closed or emergency stop is active."
+    usage = db_manager.get_training_session_usage(session.key)
+    stake = CONTROL_STATE.get_stake_ladder()[0]
+    if (balance is None or stake > MAX_ORDER_STAKE or usage["reservations"] >= SESSION_MAX_ORDERS
+            or usage["reserved_stake"] + stake > SESSION_MAX_STAKE or usage["unresolved"]
+            or not CONTROL_STATE.can_reserve_daily_risk(
+                db_manager.current_wat_day(), _today_realized_loss(db_manager.current_wat_day()), [stake], balance)):
+        return "Existing execution and risk checks do not permit a new order."
+    refreshed = execution_snapshot()
+    if refreshed["target_reached"] or not refreshed["profit_complete"]:
+        return "Daily profit protection blocks execution."
+    return None
+
+
+tg_bridge = TelegramBridge(
+    manual_scan_callback=_telegram_scan,
+    status_callback=lambda: _dashboard_summary(),
+    resume_check=_telegram_resume_blocker,
+)
 
 
 def _handle_telegram_event(event: Dict[str, Any]) -> None:
@@ -414,6 +481,7 @@ async def lifespan(app: FastAPI):
     _acquire_single_instance_lock()
     stop_event = threading.Event()
     training_thread: Optional[threading.Thread] = None
+    notification_thread: Optional[threading.Thread] = None
     try:
         if os.getenv("AUTO_TRAINING_TRADING", "0") == "1":
             if not training_scheduling_enabled():
@@ -421,6 +489,12 @@ async def lifespan(app: FastAPI):
             if CONTROL_STATE.get_stake_ladder()[0] > MAX_ORDER_STAKE:
                 raise RuntimeError("Configured stake exceeds the approved automatic TRAINING per-order cap.")
         init_own_database()
+        saved_controls = execution_snapshot()
+        CONTROL_STATE.set_paused(saved_controls["paused"])
+        if saved_controls["stake"] is not None:
+            if saved_controls["stake"] > MAX_ORDER_STAKE:
+                raise RuntimeError("Persisted stake exceeds the approved per-order cap.")
+            CONTROL_STATE.set_base_stake(saved_controls["stake"])
         if not CONTROL_STATE.load_emergency_stop():
             raise RuntimeError("Persistent emergency-stop state is unavailable; backend startup refused.")
         recovered_runs = db_manager.recover_interrupted_demo_test_runs()
@@ -444,6 +518,12 @@ async def lifespan(app: FastAPI):
                 daemon=True,
             )
             training_thread.start()
+            if os.getenv("TELEGRAM_TRAINING_NOTIFICATIONS", "0") == "1" and all(tg_bridge.client_configuration().values()):
+                notification_thread = threading.Thread(
+                    target=run_training_notifications, args=(stop_event, tg_bridge),
+                    name="wealth-ai-training-notifications", daemon=True,
+                )
+                notification_thread.start()
         elif os.getenv("DISABLE_BACKGROUND_WORKERS", "1").strip() == "0":
             _check_and_record_downtime_outage()
             threading.Thread(
@@ -458,17 +538,19 @@ async def lifespan(app: FastAPI):
                 name="wealth-ai-scheduler",
                 daemon=True,
             ).start()
+        if os.getenv("TELEGRAM_CONTROL_ENABLED", "0") == "1" or os.getenv("DISABLE_BACKGROUND_WORKERS", "1") == "0":
             tg_bridge.start_polling_loop()
         yield
     finally:
         stop_event.set()
         try:
-            if training_thread is not None and training_thread.ident is not None:
-                training_thread.join(timeout=5.0)
+            for worker in (training_thread, notification_thread):
+                if worker is not None and worker.ident is not None:
+                    worker.join(timeout=5.0)
             tg_bridge.stop_polling_loop()
         finally:
-            if training_thread is not None and training_thread.is_alive():
-                logger.error("TRAINING scheduler did not exit; retaining instance locks until process exit.")
+            if any(worker is not None and worker.is_alive() for worker in (training_thread, notification_thread)):
+                logger.error("A TRAINING worker did not exit; retaining instance locks until process exit.")
             else:
                 _release_single_instance_lock()
 
@@ -514,6 +596,11 @@ class TrainingStopRequest(BaseModel):
 
 class TrainingStopClearRequest(BaseModel):
     confirm_clear: StrictBool = False
+
+
+class ExecutionSettingRequest(BaseModel):
+    setting: Literal["stake", "daily_profit_target"]
+    amount: float = Field(strict=True, allow_inf_nan=False)
 
 
 @app.post("/auth/login")
@@ -731,6 +818,17 @@ def _demo_test_readiness(signal_id: Optional[str] = None) -> Dict[str, Any]:
     signal_blockers = []
     halt_state = CONTROL_STATE.get_halt_state()
     ntp_ok = bool(_engine_metrics.get("ntp_ok"))
+    policy = execution_snapshot(now)
+    if policy["active"] is None:
+        operational_blockers.append("Outside the approved WAT execution windows.")
+    elif signal_entry_ts > 0 and not same_execution_window(signal_entry_ts, now):
+        signal_blockers.append("The signal entry is outside the current WAT execution window.")
+    if policy["target_reached"]:
+        operational_blockers.append("Daily profit target reached.")
+    if not policy["profit_complete"]:
+        operational_blockers.append("Settled daily profit is incomplete.")
+    if policy["paused"] and not halt_state["paused"]:
+        operational_blockers.append("Trading is paused by the operator.")
     if limit_error:
         operational_blockers.append(
             f"Demo execution limit configuration is invalid: {limit_error}"
@@ -949,7 +1047,8 @@ def execute_demo_test(
             detail="No eligible non-paper strategy signal exists for this ID.",
         )
     signal_entry_ts = int(signal.get("entry_ts", 0))
-    if not signal_entry_window_open(signal_entry_ts, time.time()):
+    now = time.time()
+    if not same_execution_window(signal_entry_ts, now) or not signal_entry_window_open(signal_entry_ts, now):
         raise HTTPException(
             status_code=409,
             detail="The requested strategy signal is outside its entry window.",
@@ -1034,8 +1133,13 @@ def _dashboard_summary() -> Dict[str, Any]:
         last_success = _last_market_success_ts
         training_checked = _last_account_check_ts
     market_verified = readiness["market_data_verified"]
+    scanner = scanner_status(int(time.time()))
+    scanner["telegram_configured"] = all(tg_bridge.client_configuration().values())
     scheduled = training_scheduling_enabled()
-    session = training_session_at(time.time()) if scheduled else None
+    session = execution_session_at(time.time()) if scheduled else None
+    policy = execution_snapshot()
+    if policy["stake"] is None:
+        policy["stake"] = CONTROL_STATE.get_stake_ladder()[0]
     training = {
         "enabled": scheduled,
         "worker": TRAINING_WORKER_HEARTBEAT.snapshot(enabled=scheduled),
@@ -1066,6 +1170,9 @@ def _dashboard_summary() -> Dict[str, Any]:
             "last_30_days": db_manager.get_demo_test_stats(30)["actual_profit_loss"],
         },
         "automatic_training": training,
+        "signal_scanner": scanner,
+        "execution_policy": policy,
+        "latest_ema_check": db_manager.latest_ema_check(),
         "risk": {
             key: readiness[key] for key in (
                 "status", "max_trades", "trades_used", "max_total_stake", "stake_reserved",
@@ -1085,6 +1192,20 @@ def dashboard_summary(request: Request) -> Dict[str, Any]:
         "auth_required": role != "local",
         "manual_scan_available": db_manager.DB_PROFILE != "production" and not training_scheduling_enabled(),
     }
+
+
+@app.post("/training/settings")
+def update_execution_setting(body: ExecutionSettingRequest, request: Request) -> Dict[str, Any]:
+    _require_operator(request)
+    actor = "authenticated-dashboard-operator" if (DASHBOARD_PASSWORD or OPERATOR_PASSWORD) else "local-dashboard-operator"
+    try:
+        if body.setting == "stake":
+            CONTROL_STATE.save_base_stake(body.amount, actor)
+        else:
+            change_setting(body.setting, body.amount, actor)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from None
+    return {"setting": body.setting, "amount": body.amount}
 
 
 @app.post("/training/stop")

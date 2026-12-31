@@ -162,6 +162,7 @@ def test_engine_reuses_strategy_and_blocks_mandatory_confluence(
                 raise AssertionError("Signal scanning must never place a trade.")
             raise AssertionError(f"Unexpected offline MCP tool call: {name}")
 
+    monkeypatch.setattr(own_signals, "ema_confirmation", lambda *_a, **_k: {"passed": True, "ema9": 1.05, "ema21": 1.0})
     market = OfflineMarketClient()
     slot = int(datetime(2026, 12, 16, 9, 2, tzinfo=WAT_TZ).timestamp())
     assert engine.scan(slot, market) is None
@@ -470,6 +471,7 @@ def test_pre_order_market_validation_rejects_stale_or_invalid_candles(
         ("invalid_close", "inconsistent close timestamp"),
         ("ntp", "NTP synchronization"),
         ("paused_at_submission", "final execution guard"),
+        ("window_closed_after_reservation", "Outside the approved execution windows"),
     ],
 )
 def test_follower_blocks_order_when_final_market_data_is_invalid(
@@ -485,7 +487,7 @@ def test_follower_blocks_order_when_final_market_data_is_invalid(
     monkeypatch.setenv("DEMO_TEST_ENABLED", "1")
     monkeypatch.setenv("DISABLE_BACKGROUND_WORKERS", "1")
     monkeypatch.setenv("IQ_MCP_TOKEN", "mock-token")
-    monkeypatch.setenv("IQ_TRAINING_BALANCE_ID", "mock-training-balance")
+    monkeypatch.setenv("IQ_TRAINING_BALANCE_ID", "12345")
     monkeypatch.setenv("DEMO_TEST_MAX_TRADES", "1")
     monkeypatch.setenv("DEMO_TEST_MAX_TOTAL_STAKE", "10.00")
     monkeypatch.setattr(own_signals, "verify", lambda *_args: 3)
@@ -496,7 +498,10 @@ def test_follower_blocks_order_when_final_market_data_is_invalid(
     monkeypatch.setattr(follower_runner, "get_last_ntp_check", lambda: {"ok": invalid_data != "ntp"})
     CONTROL_STATE.set_base_stake(10.0)
 
-    clock = {"now": 1_800_000_010.0}
+    at = datetime(2026, 12, 17, 9, 3, 10, tzinfo=WAT_TZ).timestamp()
+    clock = {"now": at}
+    monkeypatch.setattr(db_manager, "time", SimpleNamespace(time=lambda: clock["now"]))
+    monkeypatch.setattr(own_signals, "ema_confirmation", lambda *_a, **_k: {"passed": True})
 
     def fake_sleep(seconds: float) -> None:
         clock["now"] += seconds
@@ -517,12 +522,14 @@ def test_follower_blocks_order_when_final_market_data_is_invalid(
             self.order_attempts = 0
 
         def call(self, name: str, args: Dict[str, Any]) -> Any:
+            if name == "get_capabilities":
+                return {"mode": "read-write"}
             if name == "list_balances":
                 return {
                     "balances": [
                         {
                             "type": "training",
-                            "id": "mock-training-balance",
+                            "balance_id": 12345,
                             "amount": 1000,
                         }
                     ]
@@ -531,10 +538,11 @@ def test_follower_blocks_order_when_final_market_data_is_invalid(
                 return {
                     "assets": [
                         {
-                            "asset_id": "mock-asset",
+                            "asset_id": 67890,
                             "name": "AUD/USD",
                             "is_open": True,
                             "expiration_sizes_seconds": [60],
+                            "profit_percent": 84,
                         }
                     ]
                 }
@@ -585,12 +593,15 @@ def test_follower_blocks_order_when_final_market_data_is_invalid(
     }
     claim_demo_test_run(signal["id"], max_trades=1, max_total_stake=10)
     client = InvalidMarketClient()
-    if invalid_data == "paused_at_submission":
+    if invalid_data in {"paused_at_submission", "window_closed_after_reservation"}:
         real_reserve = follower_runner.reserve_demo_order
 
         def pause_after_reservation(*args: Any) -> None:
             real_reserve(*args)
-            CONTROL_STATE.set_paused(True)
+            if invalid_data == "paused_at_submission":
+                CONTROL_STATE.set_paused(True)
+            else:
+                clock["now"] = datetime(2026, 12, 17, 10, 0, tzinfo=WAT_TZ).timestamp()
 
         monkeypatch.setattr(follower_runner, "reserve_demo_order", pause_after_reservation)
 
@@ -598,7 +609,7 @@ def test_follower_blocks_order_when_final_market_data_is_invalid(
 
     assert client.order_attempts == 0
     assert error_text in db_manager.get_demo_test_run(signal["id"])["error"]
-    if invalid_data == "paused_at_submission":
+    if invalid_data in {"paused_at_submission", "window_closed_after_reservation"}:
         with db_manager.get_connection(read_only=True) as connection:
             assert connection.execute("SELECT status FROM demo_test_orders").fetchone()[0] == "BLOCKED"
     else:
@@ -748,6 +759,8 @@ def test_readiness_serializes_invalid_limit_configuration(
 def test_readiness_uses_requested_signal_and_only_reads(
     monkeypatch: pytest.MonkeyPatch, temporary_database: Path, ineligible_expiry: Any
 ) -> None:
+    at = datetime(2026, 12, 17, 9, 3, tzinfo=WAT_TZ).timestamp()
+    monkeypatch.setattr(time, "time", lambda: at)
     from fastapi.testclient import TestClient
 
     signal = _prepare_preflight_state(monkeypatch, "selected-signal", entry_ts=int(time.time()) + 30)
@@ -809,7 +822,7 @@ def test_demo_submission_is_never_retried_or_repeated(
     monkeypatch.setenv("AUTO_TRAINING_TRADING", "1" if scheduled else "0")
     monkeypatch.setenv("DISABLE_BACKGROUND_WORKERS", "1")
     monkeypatch.setenv("IQ_MCP_TOKEN", "mock-token")
-    monkeypatch.setenv("IQ_TRAINING_BALANCE_ID", "mock-training-balance")
+    monkeypatch.setenv("IQ_TRAINING_BALANCE_ID", "12345")
     monkeypatch.setenv("DEMO_TEST_MAX_TRADES", "1")
     monkeypatch.setenv("DEMO_TEST_MAX_TOTAL_STAKE", "10.00")
     monkeypatch.setattr(own_signals, "verify", lambda *_args: 3)
@@ -822,8 +835,10 @@ def test_demo_submission_is_never_retried_or_repeated(
                         lambda *_args, **_kwargs: {"outcome": "EQUAL", "profit": 0.0, "close_price": 1.0})
     CONTROL_STATE.set_base_stake(10.0)
 
-    now = datetime(2026, 12, 17, 9, 2, 55, tzinfo=WAT_TZ).timestamp() if scheduled else time.time()
+    now = datetime(2026, 12, 17, 9, 2, 55, tzinfo=WAT_TZ).timestamp()
     clock = {"now": now}
+    monkeypatch.setattr(db_manager, "time", SimpleNamespace(time=lambda: clock["now"]))
+    monkeypatch.setattr(own_signals, "ema_confirmation", lambda *_a, **_k: {"passed": True})
     entry_ts = int(now) + (5 if scheduled else 1)
     candle_reads = []
 
@@ -846,12 +861,14 @@ def test_demo_submission_is_never_retried_or_repeated(
             self.order_attempts = 0
 
         def call(self, name: str, args: Dict[str, Any]) -> Any:
+            if name == "get_capabilities":
+                return {"mode": "read-write"}
             if name == "list_balances":
                 return {
                     "balances": [
                         {
                             "type": "training",
-                            "id": "mock-training-balance",
+                            "balance_id": 12345,
                             "amount": 1000,
                         }
                     ]
@@ -864,9 +881,10 @@ def test_demo_submission_is_never_retried_or_repeated(
                             "name": "AUD/USD",
                             "is_open": True,
                             "expiration_sizes_seconds": [60],
+                            "profit_percent": 84,
                         }] if scheduled else []),
                         {
-                            "asset_id": "mock-asset",
+                            "asset_id": 67890,
                             "name": "AUD/USD",
                             "is_open": True,
                             "expiration_sizes_seconds": [60],
@@ -897,7 +915,8 @@ def test_demo_submission_is_never_retried_or_repeated(
         def call_once(self, name: str, args: Dict[str, Any]) -> Any:
             assert name == "place_trade"
             self.order_attempts += 1
-            assert args["asset_id"] == "mock-asset"
+            assert args["asset_id"] == 67890
+            assert type(args["balance_id"]) is int and args["balance_id"] == 12345
             assert args["amount"] == 10.0
             if settles:
                 return {"position_id": "confirmed-training-position"}
@@ -906,7 +925,7 @@ def test_demo_submission_is_never_retried_or_repeated(
     signal = {
         "id": "uncertain-order-signal",
         "pair": "AUD/USD",
-        "asset_id": "mock-asset",
+        "asset_id": 67890,
         "direction": "BUY",
         "expiry_min": 1,
         "slot_ts": entry_ts - 60,

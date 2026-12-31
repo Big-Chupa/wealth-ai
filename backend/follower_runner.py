@@ -27,6 +27,7 @@ from db_manager import (
     set_emergency_stop,
     update_demo_order,
 )
+from execution_policy import change_setting, same_execution_window, submission_blocker
 from event_bus import SIGNAL_BUS
 from iqbot.mcp import MCPError
 from ntp_clock import get_last_ntp_check
@@ -101,6 +102,11 @@ class BotControlState:
         with self._lock:
             base = self.base_stake
             return [round(base, 2), round(base * 2, 2), round(base * 4, 2)]
+
+    def save_base_stake(self, stake: float, actor: str) -> None:
+        with self._lock:
+            change_setting("operator_stake", stake, actor)
+            self.base_stake = round(stake, 2)
 
     def get_halt_state(self) -> Dict[str, bool]:
         with self._lock:
@@ -252,6 +258,27 @@ def _execution_error(
     )
 
 
+def _blitz_positive_integer(value: Any, field: str) -> int:
+    """Normalize numeric configuration and never send a JSON string as an order ID."""
+    if type(value) is int and value > 0:
+        return value
+    if isinstance(value, str) and value.isascii() and value.isdecimal():
+        result = int(value)
+        if result > 0:
+            return result
+    raise ValueError(f"Blitz requires a positive integer {field}.")
+
+
+def _verify_training_order_scope(mcp_client: Any) -> None:
+    """Token scope is necessary for execution; it does not certify account permission."""
+    try:
+        capabilities = safe_mcp_call(mcp_client, "get_capabilities", {})
+    except Exception:
+        raise PermissionError("Blitz token write access could not be verified.") from None
+    if not isinstance(capabilities, dict) or capabilities.get("mode") != "read-write":
+        raise PermissionError("The broker did not report Blitz read-write scope for this token.")
+
+
 def _verify_training_balance(mcp_client: Any) -> Dict[str, Any]:
     """Return only the configured training balance; never fall back to another account."""
     client_auth = getattr(mcp_client, "is_authenticated", None)
@@ -294,11 +321,11 @@ def _today_realized_loss(day_str: str) -> float:
         row = connection.execute(
             """
             SELECT
-                COALESCE(SUM(CASE WHEN UPPER(result) IN ('WIN', 'LOSS', 'EQUAL')
+                COALESCE(SUM(CASE WHEN UPPER(result) IN ('WIN', 'LOSS', 'EQUAL', 'CANCELED')
                                        AND profit IS NOT NULL
                                   THEN profit ELSE 0 END), 0.0) AS net,
                 COALESCE(SUM(CASE WHEN UPPER(result) IN ('OPEN', 'UNKNOWN')
-                                       OR (UPPER(result) IN ('WIN', 'LOSS', 'EQUAL')
+                                       OR (UPPER(result) IN ('WIN', 'LOSS', 'EQUAL', 'CANCELED')
                                            AND profit IS NULL)
                                   THEN stake ELSE 0 END), 0.0) AS open_risk
             FROM follow
@@ -474,6 +501,28 @@ def _passes_two_hour_zone(
     return current_price - min(candle[3] for candle in recent) >= average_range
 
 
+def _broker_settled_ts(trade: dict, now: float) -> int | None:
+    for key in ("settled_at", "closed_at", "close_time"):
+        value = trade.get(key)
+        try:
+            if type(value) in (int, float) or isinstance(value, str) and value.isdigit():
+                ts = float(value)
+                if ts >= 1e12:
+                    ts /= 1000
+            elif isinstance(value, str):
+                parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+                if parsed.tzinfo is None:
+                    continue
+                ts = parsed.timestamp()
+            else:
+                continue
+        except (OverflowError, ValueError):
+            continue
+        if math.isfinite(ts) and 0 < ts <= now + 5:
+            return int(ts)
+    return None
+
+
 def _poll_trade_result(
     mcp_client: Any, position_id: str, timeout_sec: float = 40.0
 ) -> Optional[Dict[str, Any]]:
@@ -498,15 +547,16 @@ def _poll_trade_result(
                 raw_result = str(
                     trade.get("result") or trade.get("outcome") or ""
                 ).upper()
+                if raw_result == "CANCELLED":
+                    raw_result = "CANCELED"
                 if status not in ("closed", "settled", "finished") and raw_result not in (
-                    "WIN",
-                    "LOSS",
-                    "EQUAL",
-                    "TIE",
+                    "WIN", "LOSS", "EQUAL", "TIE", "CANCELED",
                 ):
                     continue
                 outcome = "EQUAL" if raw_result in ("EQUAL", "TIE") else raw_result
-                raw_profit = trade.get("profit")
+                raw_profit = trade.get("net_profit")
+                if raw_profit is None:
+                    raw_profit = trade.get("profit")
                 if raw_profit is None:
                     raw_profit = trade.get("pnl")
                 try:
@@ -518,13 +568,14 @@ def _poll_trade_result(
                     if parsed_profit is not None and math.isfinite(parsed_profit)
                     else None
                 )
-                if outcome not in ("WIN", "LOSS", "EQUAL"):
+                if outcome not in ("WIN", "LOSS", "EQUAL", "CANCELED"):
                     if profit is None:
                         continue
                     outcome = "WIN" if profit > 0 else ("LOSS" if profit < 0 else "EQUAL")
                 return {
                     "outcome": outcome,
                     "profit": profit,
+                    "settled_ts": _broker_settled_ts(trade, time.time()),
                     "close_price": float(trade.get("close_price", 0.0) or 0.0),
                 }
         except Exception:
@@ -616,7 +667,8 @@ def execute_signal_follower(
         _skip(signal, "Existing strategy checker verdict is not GOOD.", persist_demo_run=True)
         return
 
-    ladder = [training_stake] if training_stake is not None else CONTROL_STATE.get_stake_ladder()
+    configured_ladder = CONTROL_STATE.get_stake_ladder()
+    ladder = [training_stake] if training_stake is not None else [configured_ladder[0]] * len(configured_ladder)
     risk_reserved = False
     final_verdict = "UNKNOWN"
     placed_any = False
@@ -635,11 +687,10 @@ def execute_signal_follower(
             mcp_client = create_mcp_client()
 
         training_balance = _verify_training_balance(mcp_client)
-        balance_id = str(
-            training_balance.get("id") or training_balance.get("balance_id") or ""
+        balance_id = _blitz_positive_integer(
+            training_balance.get("balance_id", training_balance.get("id")), "balance_id",
         )
-        if not balance_id:
-            raise PermissionError("Verified training balance has no usable ID.")
+        _verify_training_order_scope(mcp_client)
         balance_amount = float(
             training_balance.get("amount") or training_balance.get("balance") or 0.0
         )
@@ -779,12 +830,19 @@ def execute_signal_follower(
                 )
                 break
 
-            asset_id = current_asset.get("asset_id") or current_asset.get("id")
-            if asset_id is None:
-                raise ValueError("Open pair response has no asset ID.")
+            asset_id = _blitz_positive_integer(
+                current_asset.get("asset_id", current_asset.get("id")), "asset_id",
+            )
+            profit_percent = _blitz_positive_integer(current_asset.get("profit_percent"), "profit_percent")
             stake = ladder[step]
 
             def guard_order_submission() -> None:
+                try:
+                    policy_blocker = submission_blocker(time.time())
+                except Exception:
+                    raise OrderBlockedBeforeSubmission("Execution policy storage is unavailable.") from None
+                if policy_blocker:
+                    raise OrderBlockedBeforeSubmission(policy_blocker)
                 try:
                     stopped = read_emergency_stop()
                 except EmergencyStopUnavailable:
@@ -803,6 +861,12 @@ def execute_signal_follower(
                     raise OrderBlockedBeforeSubmission("A final execution guard closed before submission.")
                 try:
                     _check_pre_order_freshness(pre_order_candles)
+                    if not own_signals.ema_confirmation(
+                        pre_order_candles[60], direction, observed_ts=time.time(),
+                    )["passed"]:
+                        raise ValueError("Closed-candle EMA 9/21 no longer confirms the direction.")
+                    if not same_execution_window(entry_ts, time.time()):
+                        raise ValueError("The signal is outside its approved WAT execution window.")
                 except ValueError as exc:
                     raise OrderBlockedBeforeSubmission(str(exc)) from exc
 
@@ -821,7 +885,7 @@ def execute_signal_follower(
                         "asset_id": asset_id,
                         "direction": "call" if direction == "BUY" else "put",
                         "amount": stake,
-                        "profit_percent": current_asset.get("profit_percent", 84),
+                        "profit_percent": profit_percent,
                         "expiration_size": expiry_sec,
                     },
                     before_order=guard_order_submission,
@@ -899,13 +963,8 @@ def execute_signal_follower(
             )
 
             close_target = time.time() + expiry_sec
-            while time.time() < close_target - 4:
-                if CONTROL_STATE.is_halted():
-                    final_verdict = "STOPPED"
-                    break
-                time.sleep(min(0.25, close_target - 4 - time.time()))
-            if final_verdict == "STOPPED":
-                break
+            # Pause and emergency stop block new orders, while a confirmed open
+            # position still needs its broker settlement recorded.
             while time.time() < close_target:
                 time.sleep(min(0.1, close_target - time.time()))
 
@@ -975,6 +1034,7 @@ def execute_signal_follower(
                 position_id=position_id,
                 result=outcome,
                 profit=profit,
+                broker_settled_ts=settled.get("settled_ts"),
             )
             SIGNAL_BUS.publish(
                 {
@@ -988,6 +1048,9 @@ def execute_signal_follower(
 
             if outcome == "WIN":
                 final_verdict = f"WON_STEP_{step}"
+                break
+            if outcome == "CANCELED":
+                final_verdict = "CANCELED"
                 break
             if training_stake is not None:
                 final_verdict = "EQUAL" if outcome == "EQUAL" else "LOST_ALL"

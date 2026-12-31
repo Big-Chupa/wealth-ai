@@ -1,10 +1,17 @@
 from __future__ import annotations
 
 import html
+import time
+import sqlite3
+import db_manager
+from execution_policy import change_setting, snapshot
+from engine import SignalMarketUnavailable
+from training_policy import MAX_ORDER_STAKE
 import logging
 import math
 import os
 import threading
+from datetime import datetime
 from datetime import datetime
 from typing import Any, Callable, Dict, Optional
 
@@ -44,11 +51,19 @@ class TelegramBridge:
     def __init__(
         self,
         manual_scan_callback: Optional[Callable[[], Optional[Dict[str, Any]]]] = None,
+        *,
+        status_callback: Callable | None = None,
+        resume_check: Callable | None = None,
     ) -> None:
         self.bot_token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
         self.owner_chat_id = str(os.getenv("TELEGRAM_OWNER_CHAT_ID", "")).strip()
         self.client_chat_id = str(os.getenv("CLIENT_TELEGRAM_CHAT_ID", "")).strip()
         self.manual_scan_callback = manual_scan_callback
+        self.status_callback = status_callback
+        self.resume_check = resume_check
+        self.operator_ids = set(os.getenv("TELEGRAM_OPERATOR_USER_IDS", "").replace(",", " ").split())
+        self.viewer_ids = set(os.getenv("TELEGRAM_VIEWER_USER_IDS", "").replace(",", " ").split())
+        self._confirmations = {}
         self._last_update_id = 0
         self._stop_event = threading.Event()
         self._poll_thread: Optional[threading.Thread] = None
@@ -67,19 +82,19 @@ class TelegramBridge:
             logger.error("Owner Telegram notification failed: %s", exc)
 
     def _send_to_chat(
-        self, text: str, chat_id: str, *, verify_recipient: bool = False
+        self, text: str, chat_id: str, *, verify_recipient: bool = False, keyboard: dict | None = None
     ) -> Dict[str, Any]:
         if not self.bot_token:
             raise TelegramDeliveryError("TELEGRAM_BOT_TOKEN is not configured.")
         if not chat_id:
             raise TelegramDeliveryError("Telegram destination chat ID is not configured.")
         url = f"https://api.telegram.org/bot{self.bot_token}/sendMessage"
+        payload = {"chat_id": chat_id, "text": text, "parse_mode": "HTML"}
+        if keyboard is not None:
+            payload["reply_markup"] = keyboard
         try:
             with httpx.Client(timeout=8.0) as client:
-                response = client.post(
-                    url,
-                    json={"chat_id": chat_id, "text": text, "parse_mode": "HTML"},
-                )
+                response = client.post(url, json=payload)
         except httpx.HTTPError as exc:
             status_code = getattr(getattr(exc, "response", None), "status_code", None)
             suffix = f" (HTTP {status_code})" if status_code else ""
@@ -326,92 +341,227 @@ class TelegramBridge:
             f"Engine was down for <b>{minutes} minute(s)</b> during an active session."
         )
 
-    def _process_command(self, chat_id: str, text: str) -> None:
-        if not self.owner_chat_id or chat_id != self.owner_chat_id:
-            logger.warning("Rejected Telegram command from an unauthorized chat.")
-            return
+    _BUTTONS = [
+        [("📊 Status", "status"), ("🔎 Scan", "scan")],
+        [("📜 Trades", "trades"), ("💵 Stake", "stake")],
+        [("⏸ Pause", "pause"), ("▶️ Resume", "resume")],
+        [("❓ Help", "help"), ("🛑 Emergency stop", "emergency_stop")],
+    ]
 
+    def _reply(self, chat_id: str, text: str, *, confirm: bool = False) -> None:
+        buttons = [[label for label, _ in row] for row in self._BUTTONS]
+        if confirm:
+            buttons.append(["Confirm", "Cancel"])
+        try:
+            self._send_to_chat(_safe(text), chat_id, verify_recipient=True,
+                               keyboard={"keyboard": buttons, "resize_keyboard": True})
+        except TelegramDeliveryError as exc:
+            logger.warning("Telegram panel reply failed (%s).", type(exc).__name__)
+
+    @staticmethod
+    def _window_label(window: dict | None) -> str:
+        if not window:
+            return "Closed"
+        from ntp_clock import get_wat_now
+
+        start = get_wat_now(window["start_ts"]).strftime("%H:%M")
+        end = get_wat_now(window["end_ts"]).strftime("%H:%M")
+        return f"{window['name']} {start}–{end} WAT"
+
+    def _panel_status(self) -> str:
+        if self.status_callback is None:
+            return "System status unavailable."
+        system = self.status_callback()
+        p = system["execution_policy"]
+        risk = system["risk"]
+        scanner = system.get("signal_scanner", {}).get("status", "unknown")
+        automatic = system["automatic_training"]["enabled"]
+        execution_enabled = automatic or risk.get("demo_test_enabled", False)
+        execution = "Automatic TRAINING" if automatic else "One-shot TRAINING" if execution_enabled else "Disabled"
+        if execution_enabled and (risk["emergency_stopped"] or p["paused"] or p["target_reached"] or not p["active"]):
+            execution = "Blocked"
+        pnl = f"${p['realised_profit']:+.2f}" if p["profit_complete"] else "Unavailable (incomplete settlement data)"
+        target = f"${p['target']:.2f}"
+        remaining = f"${p['remaining']:.2f}" if p["profit_complete"] else "Unavailable"
+        next_window = p["next"]
+        broker_connected = system.get("broker_connected")
+        broker = "Connected" if broker_connected else "Unavailable" if broker_connected is False else "Unverified"
+        from ntp_clock import get_wat_now
+
+        next_date = get_wat_now(next_window["start_ts"]).date().isoformat()
+        return (
+            f"WEALTH AI | {'SIGNAL ONLY' if scanner == 'running' and not automatic else 'SYSTEM STATUS'}\n"
+            f"Broker: {broker} | Market data: {'Verified' if system['market_verified'] else 'Unverified'}\n"
+            f"Account: {system['account_type'] or 'Unverified'}\n"
+            f"Scanner: {scanner} | Execution: {execution}\n"
+            f"Window: {self._window_label(p['active'])}\n"
+            f"Next: {next_date} {self._window_label(next_window)}\n"
+            f"Daily realised profit: {pnl} | Target: {target} | Remaining: {remaining}\n"
+            f"Executed today: {p['executed']} | Settled wins: {p['wins']} | Losses: {p['losses']}\n"
+            f"Pause: {'Active' if p['paused'] else 'Off'} | Emergency stop: {'Active' if risk['emergency_stopped'] else 'Off'}"
+            + ("\nDAILY PROFIT TARGET REACHED" if p["target_reached"] else "")
+        )
+
+    def _panel_trades(self) -> str:
+        from ntp_clock import get_wat_now
+
+        rows = [row for row in db_manager.get_demo_trade_history(50) if row["position_id"]][:8]
+        if not rows:
+            return "No broker-confirmed trades recorded. Telegram signals are separate."
+        lines = ["Recent broker-confirmed TRAINING orders"]
+        for row in rows:
+            placed = row["placed"]
+            try:
+                entry = get_wat_now(datetime.fromisoformat(placed).timestamp()).strftime("%d %b %H:%M WAT") if placed else "Unavailable"
+            except ValueError:
+                entry = "Unavailable"
+            profit = f"${row['profit']:+.2f}" if row["profit"] is not None else "Unavailable"
+            lines.append(
+                f"{row['pair'] or '?'} {row['direction'] or '?'} | ${row['stake']:.2f} | Entry {entry}\n"
+                f"Expiry {row['expiry'] or '?'} seconds | Order {row['position_id']} | "
+                f"{row['order_status']} ({row['result']}) | P/L {profit}"
+            )
+        return "\n\n".join(lines)
+
+    def _process_command(self, chat_id: str, text: str, *, sender_id: str = "", chat_type: str = "") -> None:
+        operator = bool(sender_id and chat_id == self.owner_chat_id and sender_id in self.operator_ids)
+        viewer = bool(sender_id and chat_id == self.client_chat_id and (
+            sender_id in self.viewer_ids or chat_type == "private" and sender_id == chat_id
+        ))
+        if not operator and not viewer:
+            return
+        button = {label: command for row in self._BUTTONS for label, command in row}
         parts = text.strip().split()
         if not parts:
             return
-        command = parts[0].lower().lstrip("/").split("@", 1)[0]
+        command = button.get(text.strip(), parts[0].lower().lstrip("/").split("@", 1)[0])
+        key = (chat_id, sender_id)
+        if command in {"pause", "resume", "stop", "emergency_stop", "emergencystop", "confirm", "cancel", "target"} and not operator:
+            self._reply(chat_id, "This control requires an authorised operator.")
+            return
+        actor = f"telegram:{sender_id}"
+        try:
+            if command == "status":
+                self._reply(chat_id, self._panel_status())
+            elif command in {"start", "help"}:
+                self._reply(chat_id,
+                    "Status: live system summary. Scan: fresh analysis only. Trades: broker history. "
+                    "Stake: view or request /stake AMOUNT. Use /target AMOUNT for the daily threshold. "
+                    "Pause, Resume, and Emergency stop are operator-only. Execution windows: "
+                    "09:00–10:00 and 15:00–16:00 WAT. Maximum TRAINING stake $10 per order, "
+                    "$100 and 20 orders per session. Resume and changes require confirmation.")
+            elif command == "trades":
+                self._reply(chat_id, self._panel_trades())
+            elif command == "scan":
+                if self.manual_scan_callback is None:
+                    self._reply(chat_id, "Manual scan is unavailable.")
+                    return
+                try:
+                    result = self.manual_scan_callback()
+                except SignalMarketUnavailable:
+                    self._reply(chat_id, "Scan blocked. Required broker market data was unavailable.")
+                    return
+                if result:
+                    self._reply(chat_id,
+                        f"Diagnostic result only | {result['pair']} {result['direction']} | "
+                        f"{result['expiry_min']} minute expiry | EMA 9/21 confirmed. "
+                        "No scheduled entry or broker order.")
+                else:
+                    self._reply(chat_id, "Scan completed. No qualifying signal.")
+            elif command == "pause":
+                CONTROL_STATE.set_paused(True)
+                change_setting("operator_paused", True, actor)
+                self._confirmations.pop(key, None)
+                self._reply(chat_id, "Trading paused. New orders are blocked.")
+            elif command in {"emergency_stop", "emergencystop", "stop"}:
+                try:
+                    already_stopped = db_manager.read_emergency_stop()
+                except EmergencyStopUnavailable:
+                    already_stopped = False
+                if not already_stopped:
+                    try:
+                        CONTROL_STATE.trigger_emergency_stop(actor)
+                    except EmergencyStopUnavailable:
+                        self._reply(chat_id, "New orders are blocked in this process. Stop storage is unavailable.")
+                        return
+                else:
+                    CONTROL_STATE.load_emergency_stop()
+                self._confirmations.pop(key, None)
+                self._reply(chat_id, "Emergency stop active. New orders are blocked.")
+            elif command in {"stake", "target"}:
+                status = snapshot()
+                current = (status["stake"] or CONTROL_STATE.get_stake_ladder()[0]) if command == "stake" else status["target"]
+                if len(parts) == 1:
+                    self._reply(chat_id, f"Current {command}: ${current:.2f}." +
+                                (f" Request a change with /{command} AMOUNT." if operator else ""))
+                elif not operator:
+                    self._reply(chat_id, "This control requires an authorised operator.")
+                else:
+                    from decimal import Decimal, InvalidOperation
+                    try:
+                        value = Decimal(parts[1])
+                        limit = MAX_ORDER_STAKE if command == "stake" else 1000000
+                        if (len(parts) != 2 or not value.is_finite() or not Decimal("0.01") <= value <= limit
+                                or value != value.quantize(Decimal("0.01"))):
+                            raise ValueError
+                    except (ValueError, InvalidOperation):
+                        self._reply(chat_id, "Invalid amount or amount exceeds the approved limit.")
+                        return
+                    self._confirmations[key] = (command, value, time.monotonic() + 120)
+                    self._reply(chat_id, f"Confirm changing {command} to ${value:.2f}.", confirm=True)
+            elif command == "resume":
+                self._confirmations[key] = ("resume", None, time.monotonic() + 120)
+                self._reply(chat_id, "Confirm the resume request. Execution checks will run again.", confirm=True)
+            elif command == "cancel":
+                self._confirmations.pop(key, None)
+                self._reply(chat_id, "Request cancelled.")
+            elif command == "confirm":
+                pending = self._confirmations.pop(key, None)
+                if pending is None or time.monotonic() > pending[2]:
+                    self._reply(chat_id, "No current request to confirm.")
+                    return
+                action, value, _ = pending
+                if action == "resume":
+                    reason = self.resume_check() if self.resume_check else "Execution verification unavailable."
+                    if reason:
+                        self._reply(chat_id, reason)
+                        return
+                    change_setting("operator_paused", False, actor)
+                    CONTROL_STATE.resume()
+                    self._reply(chat_id, "Pause lifted. TRAINING execution remains subject to all order checks.")
+                else:
+                    if action == "stake":
+                        CONTROL_STATE.save_base_stake(float(value), actor)
+                    else:
+                        change_setting("daily_profit_target", value, actor)
+                    self._reply(chat_id, f"Saved {action}: ${value:.2f}.")
+        except Exception as exc:
+            logger.warning("Telegram panel command failed (%s).", type(exc).__name__)
+            self._reply(chat_id, "The request could not be completed safely. Check system status.")
 
-        if command == "status":
-            next_slot = next_slot_info()
-            state = "HALTED/PAUSED" if CONTROL_STATE.is_halted() else "ACTIVE (DEMO ONLY)"
-            self.send_message(
-                f"<b>Status:</b> {state}\n"
-                f"<b>Ladder:</b> {_safe(CONTROL_STATE.get_stake_ladder())}\n"
-                f"<b>Next Slot:</b> {_safe(next_slot['slot_wat'])} WAT "
-                f"(Entry {_safe(next_slot['entry_wat'])} WAT)"
+    def send_profit_notice(self) -> None:
+        if not all(self.client_configuration().values()):
+            return
+        policy = snapshot()
+        if not policy["target_reached"]:
+            return
+        key = f"daily-profit:{policy['day']}"
+        if not db_manager.claim_telegram_delivery(key, "daily_profit_stop"):
+            return
+        try:
+            self.verify_client_destination()
+        except TelegramDeliveryError as exc:
+            db_manager.finish_telegram_delivery(key, "FAILED", None, str(exc), retry_after=exc.retry_after)
+            return
+        try:
+            delivery = self.send_verified_client_message(
+                f"DAILY PROFIT TARGET REACHED | {policy['day']} WAT\n"
+                "New order submissions are blocked for the rest of the WAT day."
             )
-        elif command == "pause":
-            CONTROL_STATE.set_paused(True)
-            self.send_message("Trading paused by owner.")
-        elif command == "resume":
-            CONTROL_STATE.resume()
-            if CONTROL_STATE.is_halted():
-                self.send_message("Emergency stop is active. An authenticated dashboard operator must clear it.")
-            else:
-                self.send_message("Trading resumed by owner (demo-only mode).")
-        elif command in ("emergencystop", "emergency_stop", "stop"):
-            try:
-                CONTROL_STATE.trigger_emergency_stop("telegram-owner")
-            except EmergencyStopUnavailable:
-                self.send_message("New entries are blocked in this process. Emergency-stop storage is unavailable.")
-            else:
-                self.send_message("EMERGENCY STOP activated. New entries are blocked.")
-        elif command == "stake":
-            if len(parts) != 2:
-                self.send_message(
-                    f"Current stake ladder: {_safe(CONTROL_STATE.get_stake_ladder())}. "
-                    "Usage: /stake 10"
-                )
-                return
-            try:
-                new_stake = CONTROL_STATE.set_base_stake(float(parts[1]))
-            except ValueError as exc:
-                self.send_message(f"Invalid stake: {_safe(exc)}")
-                return
-            self.send_message(
-                f"Base stake set to ${new_stake:.2f}; "
-                f"ladder: {_safe(CONTROL_STATE.get_stake_ladder())}"
-            )
-        elif command == "trades":
-            today = get_today_summary()
-            stats = get_scoreboard_stats(days=1)
-            net_profit = (
-                f"${float(stats['net_profit']):+.2f}"
-                if stats["net_profit"] is not None
-                else "Unavailable (no complete settled P/L)"
-            )
-            self.send_message(
-                f"<b>Today ({_safe(today['day'])})</b>\n"
-                f"Signals: {_safe(stats['signals_generated'])}\n"
-                f"Confirmed steps: {_safe(len(today['steps']))}\n"
-                f"Net profit: {_safe(net_profit)}"
-            )
-        elif command == "scan":
-            if self.manual_scan_callback is None:
-                self.send_message("Manual scan is unavailable.")
-                return
-            self.send_message("Running manual diagnostic scan...")
-            try:
-                result = self.manual_scan_callback()
-            except Exception:
-                logger.exception("Telegram-triggered diagnostic scan failed.")
-                self.send_message("Diagnostic scan failed; check the server log.")
-                return
-            if result is None:
-                self.send_message("Diagnostic scan completed with no qualifying signal.")
-        elif command == "help":
-            self.send_message(
-                "<b>Owner commands</b>\n"
-                "/status | /scan | /trades | /stake &lt;amount&gt; | "
-                "/pause | /resume | /emergencystop | /help"
-            )
+        except TelegramDeliveryError as exc:
+            db_manager.finish_telegram_delivery(key, "FAILED" if exc.retry_safe else "UNKNOWN", None, str(exc), retry_after=exc.retry_after)
         else:
-            self.send_message("Unknown command. Send /help for owner commands.")
+            db_manager.finish_telegram_delivery(key, "DELIVERED", delivery["message_id"], None)
 
     def start_polling_loop(self) -> None:
         if not self.is_configured:
@@ -459,16 +609,21 @@ class TelegramBridge:
                     discard_pending_updates = False
                     continue
                 for update in data.get("result", []):
-                    self._last_update_id = max(
-                        self._last_update_id, int(update["update_id"])
-                    )
+                    update_id = int(update["update_id"])
+                    if update_id <= self._last_update_id:
+                        continue
+                    self._last_update_id = update_id
                     message = update.get("message") or {}
                     chat_id = str((message.get("chat") or {}).get("id") or "")
                     text = str(message.get("text") or "")
-                    if text.startswith("/"):
-                        self._process_command(chat_id, text)
+                    if text:
+                        self._process_command(chat_id, text,
+                                              sender_id=str((message.get("from") or {}).get("id") or ""),
+                                              chat_type=str((message.get("chat") or {}).get("type") or ""))
+                self.send_profit_notice()
             except (
                 httpx.HTTPError,
+                sqlite3.Error,
                 ValueError,
                 KeyError,
                 TypeError,

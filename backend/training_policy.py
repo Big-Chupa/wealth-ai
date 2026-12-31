@@ -52,3 +52,29 @@ def training_session_at(timestamp: float) -> TrainingSession | None:
         int(start.timestamp()),
         int(end.timestamp()),
     )
+
+
+
+def execution_session_at(timestamp: float) -> TrainingSession | None:
+    from execution_policy import execution_windows
+
+    active = execution_windows(timestamp)["active"]
+    if active is None:
+        return None
+    day = get_wat_now(timestamp).date().isoformat()
+    return TrainingSession(
+        f"{day}:{active['name'].lower()}:{active['start_ts']}", active["name"],
+        active["start_ts"], active["end_ts"],
+    )
+
+
+def next_execution_slot_info(timestamp: float) -> dict:
+    from execution_policy import execution_windows
+    from ntp_clock import next_slot_info
+
+    while True:
+        slot = next_slot_info(timestamp)
+        entry_ts = slot["entry_ts"]
+        if entry_ts is None or execution_session_at(entry_ts):
+            return slot
+        timestamp = max(entry_ts, execution_windows(entry_ts)["next"]["start_ts"] - 60)

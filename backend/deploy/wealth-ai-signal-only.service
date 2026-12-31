@@ -1,0 +1,27 @@
+[Unit]
+Description=Wealth AI signal-only market scanner
+After=wealth-ai.service network-online.target
+Wants=network-online.target
+Requisite=wealth-ai.service
+PartOf=wealth-ai.service
+
+[Service]
+Type=simple
+User=wealth-ai
+Group=wealth-ai
+WorkingDirectory=/opt/wealth-ai/backend
+EnvironmentFile=/etc/wealth-ai/backend.env
+Environment=PYTHON_DOTENV_DISABLED=1
+ExecStart=/opt/wealth-ai/backend/.venv/bin/python -B /opt/wealth-ai/backend/signal_only.py
+Restart=on-failure
+RestartSec=10
+UMask=0077
+StateDirectory=wealth-ai
+StateDirectoryMode=0700
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

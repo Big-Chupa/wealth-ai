@@ -112,3 +112,50 @@ CREATE TABLE telegram_deliveries(
     error TEXT,
     updated_ts INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS signal_only_sessions (
+    session_key TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    start_ts INTEGER NOT NULL,
+    end_ts INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS signal_only_slots (
+    slot_ts INTEGER PRIMARY KEY,
+    session_key TEXT NOT NULL REFERENCES signal_only_sessions(session_key),
+    started_ts INTEGER NOT NULL,
+    completed_ts INTEGER,
+    status TEXT NOT NULL CHECK (status IN ('PROCESSING', 'COMPLETED', 'SKIPPED', 'BLOCKED', 'FAILED')),
+    reason TEXT NOT NULL,
+    signal_id TEXT REFERENCES signals(signal_id)
+);
+
+CREATE INDEX IF NOT EXISTS signal_only_slots_session ON signal_only_slots(session_key, status);
+
+CREATE TABLE IF NOT EXISTS daily_profit_stops (
+    day TEXT PRIMARY KEY,
+    reached_ts INTEGER NOT NULL,
+    profit REAL NOT NULL,
+    target REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS operator_control_audit (
+    id INTEGER PRIMARY KEY,
+    changed_ts INTEGER NOT NULL,
+    actor TEXT NOT NULL,
+    setting TEXT NOT NULL,
+    value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS ema_scan_checks(
+    id INTEGER PRIMARY KEY,
+    slot_ts INTEGER NOT NULL,
+    pair TEXT NOT NULL,
+    direction TEXT NOT NULL,
+    checked_ts INTEGER NOT NULL,
+    details TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS demo_orders_settlement_idx ON demo_test_orders(status, updated_ts);
+
+CREATE TABLE IF NOT EXISTS order_settlement_clock (
+    position_id TEXT PRIMARY KEY,
+    broker_settled_ts INTEGER NOT NULL
+);

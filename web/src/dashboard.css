@@ -195,6 +195,20 @@ body { min-width: 320px; min-height: 100vh; }
   border-color: #283C6B;
 }
 
+.tradingSetting {
+  display: grid;
+  gap: 6px;
+}
+
+.tradingSetting input {
+  width: 9rem;
+  padding: 8px;
+  background: #0b1429;
+  border: 1px solid #283c6b;
+  border-radius: 7px;
+  color: #fff;
+}
+
 .buttonText {
   color: #FFFFFF;
   font-weight: 600;

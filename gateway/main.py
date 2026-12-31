@@ -13,7 +13,7 @@ READ_ROUTES = frozenset({
     "trades", "telegram/status", "stream",
 })
 WRITE_ROUTES = frozenset({
-    "auth/login", "auth/logout", "training/stop", "training/stop/clear",
+    "auth/login", "auth/logout", "training/stop", "training/stop/clear", "training/settings",
     "market-data/check", "demo-test/verify", "telegram/report",
 })
 REQUEST_HEADERS = {

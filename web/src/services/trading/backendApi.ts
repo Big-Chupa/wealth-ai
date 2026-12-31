@@ -45,6 +45,8 @@ export interface RecordedSignal {
   entry_ts: number;
   expiry_min: number;
   paper: boolean;
+  signal_only?: boolean;
+  ema_confirmation?: { passed: boolean; ema9: number | null; ema21: number | null };
   checks?: Record<string, boolean>;
   quality?: { agree: number; against: number; votes: Record<string, number> };
   candles_1m?: { ts: number; open: number; high: number; low: number; close: number }[];
@@ -86,6 +88,28 @@ export interface DashboardSummary {
     unresolved_trades: number;
     actual_profit_loss: number | null;
     win_rate: number | null;
+  };
+  signal_scanner?: {
+    status: string;
+    heartbeat_ts: number | null;
+    market_data: string;
+    last_successful_scan_ts: number | null;
+    last_failed_scan_ts: number | null;
+    last_issue: { status: string; reason: string; completed_ts: number } | null;
+    telegram_configured: boolean;
+    telegram_delivery: { status: string; updated_ts: number } | null;
+  };
+  latest_ema_check?: { pair: string; direction: string; checked_ts: number; passed: boolean } | null;
+  execution_policy?: {
+    active: { name: string; start_ts: number; end_ts: number } | null;
+    next: { name: string; start_ts: number; end_ts: number };
+    target: number;
+    realised_profit: number;
+    remaining: number;
+    profit_complete: boolean;
+    target_reached: boolean;
+    paused: boolean;
+    stake: number;
   };
   automatic_training?: {
     enabled: boolean;
@@ -152,7 +176,11 @@ export interface TelegramStatus {
   deliveries: TelegramDelivery[];
 }
 
+export type ExecutionSetting = 'stake' | 'daily_profit_target';
+
 export const backendApi = {
+  saveExecutionSetting: async (setting: ExecutionSetting, amount: number) =>
+    (await apiClient.post<{setting: ExecutionSetting; amount: number}>('/training/settings', {setting, amount})).data,
   stopAutomaticTraining: async () =>
     (await apiClient.post<{emergency_stopped: boolean}>('/training/stop', {confirm_stop: true})).data,
   clearAutomaticTrainingStop: async () =>

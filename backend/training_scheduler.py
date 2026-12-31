@@ -17,7 +17,9 @@ from follower_runner import (
     signal_entry_window_open,
     signal_has_required_checks,
 )
-from ntp_clock import get_last_ntp_check, get_wat_now, next_slot_info
+from ntp_clock import get_last_ntp_check, get_wat_now
+from execution_policy import submission_blocker
+from training_policy import execution_session_at, next_execution_slot_info as next_slot_info
 from telegram_bridge import TelegramBridge, TelegramDeliveryError
 from training_worker_status import TRAINING_WORKER_HEARTBEAT, TrainingWorkerHeartbeat
 from training_policy import (
@@ -146,6 +148,11 @@ _BLOCKED_ENTRY_REASONS = {
     "The full remaining ladder exceeds the 10% daily loss cap.",
     "Pair is closed or lacks the requested expiry before order submission.",
     "Persistent emergency stop is active.",
+    "Outside the approved execution windows.",
+    "Trading is paused by the operator.",
+    "Daily profit target reached.",
+    "Settled daily profit is incomplete.",
+    "Closed-candle EMA 9/21 no longer confirms the direction.",
     "Persistent emergency-stop state could not be verified.",
     "A final execution guard closed before submission.",
 }
@@ -204,6 +211,9 @@ def _process_slot(
     if not signal_entry_window_open(entry_ts, now) or now > entry_ts + MAX_ENTRY_LATENESS_SECONDS:
         return SlotOutcome("BLOCKED", "entry_window_closed", "The signal was outside its permitted entry window.", signal_id)
 
+    blocker = submission_blocker(now)
+    if blocker:
+        return SlotOutcome("BLOCKED", "execution_policy", blocker, signal_id)
     stake = CONTROL_STATE.get_stake_ladder()[0]
     try:
         db_manager.claim_training_session_run(signal["id"], session, stake)
@@ -252,7 +262,7 @@ def run_training_sessions(
                 now = int(time.time())
                 if cursor is None:
                     cursor = db_manager.training_slot_cursor(now)
-                current = training_session_at(now)
+                current = execution_session_at(now)
                 if current and current.key != last_session:
                     db_manager.record_training_session(current)
                     last_session = current.key
@@ -271,7 +281,7 @@ def run_training_sessions(
                         now = int(time.time())
                         if now < scan_start:
                             break
-                        session = training_session_at(slot_ts)
+                        session = execution_session_at(entry_ts)
                         if session is None:
                             raise RuntimeError("The calculated slot has no TRAINING session.")
                         heartbeat.phase("processing_slot")
@@ -285,7 +295,8 @@ def run_training_sessions(
                             )
                         else:
                             try:
-                                outcome = _process_slot(stop_event, session, slot_ts, scan_slot, verify_market, verify_clock)
+                                blocker = submission_blocker(now) if now >= session.start_ts else None
+                                outcome = SlotOutcome("BLOCKED", "execution_policy", blocker) if blocker else _process_slot(stop_event, session, slot_ts, scan_slot, verify_market, verify_clock)
                             except Exception:
                                 outcome = SlotOutcome(
                                     "FAILED", "slot_processing_failed", "An internal or upstream error interrupted this slot."

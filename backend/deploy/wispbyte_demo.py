@@ -1,13 +1,16 @@
-"""Serve the existing FastAPI dashboard in an execution-disabled demo container."""
+"""Run the existing FastAPI dashboard with opt-in scheduled TRAINING operation."""
 
 import json
 import os
 import sqlite3
+import subprocess
 import sys
 import uuid
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 import uvicorn
+from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -19,6 +22,26 @@ READ_ROUTES = {
     "/trades", "/telegram/status", "/stream",
 }
 AUTH_ROUTES = {"/auth/login", "/auth/logout"}
+SETTINGS_ROUTE = "/training/settings"
+OPERATOR_VERIFICATION = "/demo-test/verify"
+TRAINING_CONTROLS = {"/training/stop", "/training/stop/clear"}
+INTEGRATION_KEYS = (
+    "IQ_MCP_TOKEN", "IQ_TRAINING_BALANCE_ID", "TELEGRAM_BOT_TOKEN",
+    "TELEGRAM_OWNER_CHAT_ID", "CLIENT_TELEGRAM_CHAT_ID",
+)
+
+
+def load_integration_secrets():
+    path = ROOT / "data" / "integration-secrets.json"
+    if path.is_file():
+        settings = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(settings, dict) or any(
+            key not in INTEGRATION_KEYS or not isinstance(value, str)
+            for key, value in settings.items()
+        ):
+            raise RuntimeError("Hosted integration configuration has unsupported keys or values.")
+        for key, value in settings.items():
+            os.environ[key] = value.strip()
 
 
 def prepare_database():
@@ -40,6 +63,7 @@ def prepare_database():
 def main():
     os.umask(0o077)
     config = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    load_integration_secrets()
     port = int(os.environ.get("SERVER_PORT") or os.environ["PORT"])
     os.environ.update(
         WEALTH_AI_DB_PROFILE="production",
@@ -55,9 +79,67 @@ def main():
         DASHBOARD_OPERATOR_PASSWORD=config["operator"],
         SESSION_SECRET=config["session"],
     )
+    run_signal_scanner = os.environ.get("SIGNAL_ONLY_ENABLED") == "1"
+    if run_signal_scanner and os.environ.get("WEALTH_AI_HOSTED_TRAINING") == "1":
+        raise RuntimeError("Signal-only scanning and hosted TRAINING execution are mutually exclusive.")
     prepare_database()
     sys.path.insert(0, str(ROOT))
-    from server import app
+    from follower_runner import _blitz_positive_integer, _verify_training_balance, _verify_training_order_scope
+    from iqbot.mcp import create_mcp_client
+    from server import app, tg_bridge
+    from telegram_bridge import TelegramDeliveryError
+
+    original_lifespan = app.router.lifespan_context
+
+    @asynccontextmanager
+    async def hosted_lifespan(application):
+        telegram_verified = False
+        if all(tg_bridge.client_configuration().values()):
+            try:
+                await run_in_threadpool(tg_bridge.verify_client_destination)
+            except TelegramDeliveryError as exc:
+                print(f"Hosted Telegram verification failed: {exc}", flush=True)
+            else:
+                telegram_verified = True
+                print("Hosted Telegram bot and client chat verified. No message sent.", flush=True)
+        else:
+            print("Hosted Telegram bot and distinct destinations are not configured.", flush=True)
+
+        if os.environ.get("WEALTH_AI_HOSTED_TRAINING") == "1" and telegram_verified:
+            try:
+                def verify_training_readiness():
+                    client = create_mcp_client()
+                    balance = _verify_training_balance(client)
+                    _blitz_positive_integer(balance.get("balance_id", balance.get("id")), "balance_id")
+                    _verify_training_order_scope(client)
+
+                await run_in_threadpool(verify_training_readiness)
+            except Exception as exc:
+                print(f"Hosted TRAINING startup verification failed ({type(exc).__name__}).", flush=True)
+            else:
+                os.environ.update(PAPER="0", AUTO_TRAINING_TRADING="1", TELEGRAM_TRAINING_NOTIFICATIONS="1")
+                print("Hosted TRAINING balance and token read-write scope verified. Account execution remains unconfirmed; existing emergency stop applies.", flush=True)
+
+        async with original_lifespan(application):
+            scanner = None
+            if run_signal_scanner:
+                from signal_only import require_safe_configuration
+                await run_in_threadpool(require_safe_configuration)
+                scanner = subprocess.Popen(
+                    [sys.executable, "-B", str(ROOT / "signal_only.py")], cwd=ROOT,
+                )
+            try:
+                yield
+            finally:
+                if scanner is not None and scanner.poll() is None:
+                    scanner.terminate()
+                    try:
+                        await run_in_threadpool(scanner.wait, 20)
+                    except subprocess.TimeoutExpired:
+                        scanner.kill()
+                        await run_in_threadpool(scanner.wait)
+
+    app.router.lifespan_context = hosted_lifespan
 
     async def public_app(scope, receive, send):
         if scope["type"] == "lifespan":
@@ -68,7 +150,10 @@ def main():
             method = scope["method"]
             if scope["path"].startswith("/api/") and (
                 (method in {"GET", "HEAD"} and route in READ_ROUTES)
-                or (method == "POST" and route in AUTH_ROUTES)
+                or (method == "POST" and (
+                    route in AUTH_ROUTES or route in {OPERATOR_VERIFICATION, SETTINGS_ROUTE}
+                    or (route in TRAINING_CONTROLS and os.environ["AUTO_TRAINING_TRADING"] == "1")
+                ))
             ):
                 await app({**scope, "path": route, "raw_path": route.encode("ascii")}, receive, send)
                 return

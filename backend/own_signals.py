@@ -86,3 +86,23 @@ def verify(m, asset, d, closed_candles=None):
     m5_with = sg(ema([k.c for k in c5], 20) - ema([k.c for k in c5], 50)) * s == 1
     m15_with = sg(c15[-1].c - c15[-8].o) * s == 1
     return 1 + m5_with + m15_with
+
+
+
+def ema_confirmation(candles, direction, *, observed_ts):
+    """Compare the 9/21 EMA on contiguous closed one-minute candles."""
+    import math
+
+    closed = [row for row in candles if row[0] + 60 <= observed_ts]
+    if len(closed) < 21 or direction not in {"BUY", "SELL"}:
+        return {"passed": False, "ema9": None, "ema21": None, "reason": "Insufficient closed EMA history."}
+    if any(right[0] - left[0] != 60 for left, right in zip(closed, closed[1:])):
+        return {"passed": False, "ema9": None, "ema21": None, "reason": "EMA candle history has gaps."}
+    if observed_ts - (closed[-1][0] + 60) >= 60:
+        return {"passed": False, "ema9": None, "ema21": None, "reason": "EMA history is stale."}
+    prices = [row[4] for row in closed]
+    if not all(math.isfinite(price) and price > 0 for price in prices):
+        return {"passed": False, "ema9": None, "ema21": None, "reason": "Invalid EMA candle prices."}
+    fast, slow = ema(prices, 9), ema(prices, 21)
+    passed = fast > slow if direction == "BUY" else fast < slow
+    return {"passed": passed, "ema9": fast, "ema21": slow, "reason": None if passed else "EMA trend disagrees."}

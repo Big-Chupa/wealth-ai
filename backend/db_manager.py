@@ -290,10 +290,17 @@ def record_gen_slot(
         )
 
 
-def record_signal_event(signal: Dict[str, Any]) -> None:
+def record_signal_event(signal: Dict[str, Any], *, signal_only_slot: int | None = None) -> None:
     signal_id = str(signal["id"])
     slot_ts = int(signal["slot_ts"])
     with _connection() as connection:
+        if signal_only_slot is not None:
+            if signal_only_slot != slot_ts or signal.get("paper") is not True or signal.get("signal_only") is not True:
+                raise ValueError("Invalid signal-only record.")
+            connection.execute("BEGIN IMMEDIATE")
+            existing = connection.execute("SELECT 1 FROM signals WHERE signal_id = ?", (signal_id,)).fetchone()
+            if existing:
+                raise RuntimeError("The signal-only record would overwrite an existing signal.")
         connection.execute(
             """
             INSERT INTO signals (signal_id, day, slot_ts, created_ts, payload_json)
@@ -312,6 +319,14 @@ def record_signal_event(signal: Dict[str, Any]) -> None:
                 json.dumps(signal, separators=(",", ":"), allow_nan=False),
             ),
         )
+        if signal_only_slot is not None:
+            completed = connection.execute(
+                """UPDATE signal_only_slots SET status = 'COMPLETED', reason = 'Qualifying signal recorded.',
+                          completed_ts = ?, signal_id = ? WHERE slot_ts = ? AND status = 'PROCESSING'""",
+                (int(time.time()), signal_id, slot_ts),
+            )
+            if completed.rowcount != 1:
+                raise RuntimeError("The signal-only slot was not claimed.")
 
 
 def get_latest_signals(limit: int = 20) -> list[Dict[str, Any]]:
@@ -679,10 +694,12 @@ def update_demo_order(
     result: Optional[str] = None,
     profit: Optional[float] = None,
     error: Optional[str] = None,
+    broker_settled_ts: int | None = None,
 ) -> None:
     allowed_statuses = {"SUBMITTING", "OPEN", "UNKNOWN", "SETTLED", "BLOCKED"}
     if status not in allowed_statuses:
         raise ValueError("Invalid demo order status.")
+    now = int(time.time())
     with _connection() as connection:
         connection.execute(
             """
@@ -701,11 +718,20 @@ def update_demo_order(
                 result,
                 profit,
                 error,
-                int(time.time()),
+                now,
                 signal_id,
                 level,
             ),
         )
+        if status == "SETTLED":
+            from execution_policy import latch_target
+
+            if position_id and broker_settled_ts is not None:
+                connection.execute(
+                    "INSERT OR IGNORE INTO order_settlement_clock VALUES (?, ?)",
+                    (str(position_id), broker_settled_ts),
+                )
+            latch_target(connection, broker_settled_ts if broker_settled_ts is not None else now)
 
 
 def finish_demo_test_run(signal_id: str, error: Optional[str] = None) -> None:
@@ -840,7 +866,7 @@ def get_demo_test_report(day: Optional[str] = None) -> Dict[str, Any]:
         row
         for row in confirmed_orders
         if row["order_status"] == "SETTLED"
-        and str(row["result"] or "").upper() in {"WIN", "LOSS", "EQUAL"}
+        and str(row["result"] or "").upper() in {"WIN", "LOSS", "EQUAL", "CANCELED"}
     ]
     wins = sum(str(row["result"] or "").upper() == "WIN" for row in resolved)
     losses = sum(str(row["result"] or "").upper() == "LOSS" for row in resolved)
@@ -901,7 +927,7 @@ def get_demo_test_stats(days: int = 7) -> Dict[str, Any]:
         row
         for row in confirmed
         if row["order_status"] == "SETTLED"
-        and str(row["result"] or "").upper() in {"WIN", "LOSS", "EQUAL"}
+        and str(row["result"] or "").upper() in {"WIN", "LOSS", "EQUAL", "CANCELED"}
     ]
     wins = sum(str(row["result"] or "").upper() == "WIN" for row in settled)
     losses = sum(str(row["result"] or "").upper() == "LOSS" for row in settled)
@@ -979,8 +1005,9 @@ def get_telegram_deliveries() -> list[Dict[str, Any]]:
 
 def claim_telegram_delivery(report_key: str, kind: str, *, allow_retry: bool = True) -> bool:
     now = int(time.time())
-    retry_before = now - TRAINING_REPORT_RETRY_SECONDS if kind == "training_session" else now
-    maximum_attempts = TRAINING_REPORT_MAX_ATTEMPTS if kind == "training_session" else 2**31
+    automatic = kind in {"training_session", "training_notification", "signal_only_signal", "signal_only_session", "daily_profit_stop"}
+    retry_before = now - TRAINING_REPORT_RETRY_SECONDS if automatic else now
+    maximum_attempts = TRAINING_REPORT_MAX_ATTEMPTS if automatic else 2**31
     retry_key = f"telegram_retry_after:{report_key}"
     with _connection() as connection:
         claim = connection.execute(
@@ -1006,7 +1033,7 @@ def recover_interrupted_training_reports() -> int:
         cursor = connection.execute(
             """UPDATE telegram_deliveries SET status = 'UNKNOWN', updated_ts = ?,
                       error = 'Process exited before Telegram delivery could be recorded.'
-               WHERE kind IN ('training_session', 'startup') AND status = 'SENDING'""",
+               WHERE kind IN ('training_session', 'training_notification', 'startup', 'daily_profit_stop') AND status = 'SENDING'""",
             (int(time.time()),),
         )
     return cursor.rowcount
@@ -1239,7 +1266,7 @@ def get_scoreboard_stats(days: int = 1) -> Dict[str, Any]:
                 FROM demo_test_orders AS o
                 JOIN follow AS f ON f.position_id = o.position_id
                 WHERE o.day IN ({placeholders})
-                  AND UPPER(COALESCE(f.result, o.result)) IN ('WIN', 'LOSS', 'EQUAL')
+                  AND UPPER(COALESCE(f.result, o.result)) IN ('WIN', 'LOSS', 'EQUAL', 'CANCELED')
                 """,
                 target_days,
             ).fetchall()
@@ -1276,3 +1303,39 @@ def get_scoreboard_stats(days: int = 1) -> Dict[str, Any]:
         if confirmed_steps and all(row["profit"] is not None for row in confirmed_steps)
         else None,
     }
+
+
+
+def record_ema_check(slot_ts: int, pair: str, direction: str, result: dict, observed_ts: float) -> None:
+    with _connection() as db:
+        db.execute(
+            "INSERT INTO ema_scan_checks(slot_ts, pair, direction, checked_ts, details) VALUES (?, ?, ?, ?, ?)",
+            (slot_ts, pair, direction, int(observed_ts), json.dumps(result, allow_nan=False)),
+        )
+
+
+
+def record_scan_audit(key: str, status: str, start_ts: int, signal: dict | None = None) -> None:
+    payload = json.dumps({"status": status, "started_ts": start_ts, "updated_ts": int(time.time()),
+                          "signal": signal}, allow_nan=False)
+    with _connection() as db:
+        db.execute("INSERT OR REPLACE INTO kv(k, v) VALUES (?, ?)", (key, payload))
+
+
+
+def latest_ema_check() -> dict | None:
+    with _connection(read_only=True) as db:
+        row = db.execute(
+            "SELECT pair, direction, checked_ts, details FROM ema_scan_checks ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+    return {**json.loads(row["details"]), **{key: row[key] for key in ("pair", "direction", "checked_ts")}} if row else None
+
+
+
+def claim_scan_audit(key: str, now: int) -> bool:
+    with _connection() as db:
+        claim = db.execute(
+            "INSERT OR IGNORE INTO kv(k, v) VALUES (?, ?)",
+            (key, json.dumps({"status": "STARTED", "started_ts": now})),
+        )
+        return claim.rowcount == 1
