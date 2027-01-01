@@ -19,9 +19,10 @@ CONFIG_PATH = ROOT / "data" / "dashboard-secrets.json"
 BOOTSTRAP = ROOT / "data" / "initialize-demo"
 READ_ROUTES = {
     "/health", "/dashboard/summary", "/signals/latest", "/training/slots",
-    "/trades", "/telegram/status", "/stream", "/deriv/status",
+    "/trades", "/telegram/status", "/stream", "/deriv/status", "/deriv/telegram",
 }
 AUTH_ROUTES = {"/auth/login", "/auth/logout"}
+DERIV_POST_ROUTES = {"/deriv/snapshot", "/deriv/telegram/report"}
 SETTINGS_ROUTE = "/training/settings"
 OPERATOR_VERIFICATION = "/demo-test/verify"
 TRAINING_CONTROLS = {"/training/stop", "/training/stop/clear"}
@@ -87,11 +88,16 @@ def main():
     from follower_runner import _blitz_positive_integer, _verify_training_balance, _verify_training_order_scope
     from iqbot.mcp import create_mcp_client
     from deriv_dashboard import dashboard_router
-    from server import app, tg_bridge, _require_auth
+    from deriv_telegram import DerivReports
+    from server import app, tg_bridge, _can_operate, _dashboard_role, _require_auth, _require_operator
     from telegram_bridge import TelegramDeliveryError
 
-    app.include_router(dashboard_router(ROOT / "data" / "deriv-dashboard.sqlite3",
-                                        ROOT / "data" / "deriv-dashboard-token", _require_auth))
+    feed_db = ROOT / "data" / "deriv-dashboard.sqlite3"
+    automatic_after = int(os.environ.get("DERIV_TELEGRAM_AUTOMATIC_AFTER_TS", "0"))
+    reports = DerivReports(tg_bridge, automatic_after=max(0, automatic_after))
+    app.include_router(dashboard_router(feed_db, ROOT / "data" / "deriv-dashboard-token",
+                                        _require_auth, on_snapshot=reports.publish_due if automatic_after > 0 else None))
+    app.include_router(reports.router(feed_db, _dashboard_role, _can_operate, _require_operator))
     original_lifespan = app.router.lifespan_context
 
     @asynccontextmanager
@@ -124,6 +130,7 @@ def main():
                 print("Hosted TRAINING balance and token read-write scope verified. Account execution remains unconfirmed; existing emergency stop applies.", flush=True)
 
         async with original_lifespan(application):
+            await run_in_threadpool(reports.recover)
             scanner = None
             if run_signal_scanner:
                 from signal_only import require_safe_configuration
@@ -154,7 +161,7 @@ def main():
             if scope["path"].startswith("/api/") and (
                 (method in {"GET", "HEAD"} and route in READ_ROUTES)
                 or (method == "POST" and (
-                    route in AUTH_ROUTES or route in {OPERATOR_VERIFICATION, SETTINGS_ROUTE, "/deriv/snapshot"}
+                    route in AUTH_ROUTES or route in DERIV_POST_ROUTES or route in {OPERATOR_VERIFICATION, SETTINGS_ROUTE}
                     or (route in TRAINING_CONTROLS and os.environ["AUTO_TRAINING_TRADING"] == "1")
                 ))
             ):

@@ -31,6 +31,16 @@ and restrict both files to the service users. Keep these files out of source
 control. The receiver stores the latest snapshot in a separate
 `data/deriv-dashboard.sqlite3` file. The journal remains the settlement source.
 
+The Deriv dashboard uses the existing viewer and operator login. Its Telegram
+panel previews the latest closed 09:00–10:00 or 15:00–16:00 WAT session. A signed-in
+operator can confirm delivery to the configured client. Scheduled delivery is
+enabled by setting `DERIV_TELEGRAM_AUTOMATIC_AFTER_TS` on the Wispbyte dashboard
+service to the Unix timestamp of the approved cutover. Sessions that closed
+before that timestamp require an explicit send. Verify the client delivery and
+message ID before disabling the separate signal scanner. Reports use the Deriv
+demo journal, exclude one-off demo tests from strategy totals, and keep unknown
+Telegram acknowledgements in the existing delivery ledger for reconciliation.
+
 ## Prepare an observation run
 
 From the backend directory in an isolated Python environment:

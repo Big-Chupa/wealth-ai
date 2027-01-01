@@ -391,7 +391,7 @@ def main(*, dashboard_config=None):
                         at = get_wat_now(smoke_entry).isoformat()
                         print(f"One-off Deriv demo execution test scheduled for {at}.", flush=True)
                 config = dashboard_config if args.command == "run" else None
-                with publish_dashboard(config, journal, next_pilot_slot) as heartbeat:
+                with publish_dashboard(config, journal, next_pilot_slot, settings=(expiry, stake, START_HOURS)) as heartbeat:
                     loop(journal, args.command, expiry, stake, smoke_entry, heartbeat)
     except KeyboardInterrupt:
         return 0

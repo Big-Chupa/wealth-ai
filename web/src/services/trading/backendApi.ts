@@ -67,6 +67,14 @@ export interface RecordedTrade {
   profit: number | null;
 }
 
+export interface DerivSlot {
+  entry_ts: number;
+  status: string;
+  source: 'strategy' | 'test';
+  symbol?: string | null;
+  direction?: 'BUY' | 'SELL' | null;
+}
+
 export interface DerivDemoStatus {
   server_ts: number;
   stale_after_seconds: number;
@@ -77,8 +85,18 @@ export interface DerivDemoStatus {
     phase: 'waiting' | 'scanning' | 'settlement';
     emergency_stopped: boolean;
     next_entry_ts: number;
-    last_slot: {entry_ts: number; status: string; source: 'strategy' | 'test'} | null;
+    last_slot: DerivSlot | null;
+    recent_slots?: DerivSlot[];
     unresolved_orders: number;
+    risk?: {
+      stake_cents: number;
+      expiry_seconds: number;
+      max_order_stake_cents: number;
+      max_session_stake_cents: number;
+      max_session_orders: number;
+      daily_target_cents: number;
+      window_start_hours: number[];
+    };
     settled_trades: {
       entry_ts: number;
       symbol: string;
@@ -89,6 +107,14 @@ export interface DerivDemoStatus {
       source: 'strategy' | 'test';
     }[];
   } | null;
+}
+
+export interface DerivTelegramStatus {
+  configured: boolean;
+  automatic: boolean;
+  can_send: boolean;
+  preview: {session_start_ts: number; text: string} | null;
+  deliveries: {status: string; message_id: number | null; updated_ts: number}[];
 }
 
 export interface DashboardSummary {
@@ -223,8 +249,13 @@ export const backendApi = {
     (await apiClient.get<{signals: RecordedSignal[]}>('/signals/latest', { params: { limit: 100 } })).data.signals,
   getTrades: async () =>
     (await apiClient.get<{trades: RecordedTrade[]}>('/trades')).data.trades,
-  getDerivStatus: async () =>
-    (await apiClient.get<DerivDemoStatus>('/deriv/status', {timeout: 5000})).data,
+  getDerivStatus: async (signal?: AbortSignal) =>
+    (await apiClient.get<DerivDemoStatus>('/deriv/status', {timeout: 8000, signal})).data,
+  getDerivTelegramStatus: async (signal?: AbortSignal) =>
+    (await apiClient.get<DerivTelegramStatus>('/deriv/telegram', {timeout: 5000, signal})).data,
+  sendDerivTelegramReport: async (session_start_ts: number) =>
+    (await apiClient.post<{message_id: number}>('/deriv/telegram/report',
+      {session_start_ts, confirm_client_delivery: true}, {timeout: 35000})).data,
   getTelegramStatus: async () =>
     (await apiClient.get<TelegramStatus>('/telegram/status')).data,
   verifyBroker: async () =>

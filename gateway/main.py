@@ -10,11 +10,11 @@ app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 # Match the existing Caddy allowlist. Authorization still belongs to FastAPI.
 READ_ROUTES = frozenset({
     "health", "dashboard/summary", "signals/latest", "training/slots",
-    "trades", "telegram/status", "stream", "deriv/status",
+    "trades", "telegram/status", "stream", "deriv/status", "deriv/telegram",
 })
 WRITE_ROUTES = frozenset({
     "auth/login", "auth/logout", "training/stop", "training/stop/clear", "training/settings",
-    "market-data/check", "demo-test/verify", "telegram/report", "deriv/snapshot",
+    "market-data/check", "demo-test/verify", "telegram/report", "deriv/snapshot", "deriv/telegram/report",
 })
 REQUEST_HEADERS = {
     "accept", "content-type", "cookie", "origin", "last-event-id", "x-wealth-ai-web",
