@@ -19,7 +19,7 @@ CONFIG_PATH = ROOT / "data" / "dashboard-secrets.json"
 BOOTSTRAP = ROOT / "data" / "initialize-demo"
 READ_ROUTES = {
     "/health", "/dashboard/summary", "/signals/latest", "/training/slots",
-    "/trades", "/telegram/status", "/stream",
+    "/trades", "/telegram/status", "/stream", "/deriv/status",
 }
 AUTH_ROUTES = {"/auth/login", "/auth/logout"}
 SETTINGS_ROUTE = "/training/settings"
@@ -86,9 +86,12 @@ def main():
     sys.path.insert(0, str(ROOT))
     from follower_runner import _blitz_positive_integer, _verify_training_balance, _verify_training_order_scope
     from iqbot.mcp import create_mcp_client
-    from server import app, tg_bridge
+    from deriv_dashboard import dashboard_router
+    from server import app, tg_bridge, _require_auth
     from telegram_bridge import TelegramDeliveryError
 
+    app.include_router(dashboard_router(ROOT / "data" / "deriv-dashboard.sqlite3",
+                                        ROOT / "data" / "deriv-dashboard-token", _require_auth))
     original_lifespan = app.router.lifespan_context
 
     @asynccontextmanager
@@ -151,7 +154,7 @@ def main():
             if scope["path"].startswith("/api/") and (
                 (method in {"GET", "HEAD"} and route in READ_ROUTES)
                 or (method == "POST" and (
-                    route in AUTH_ROUTES or route in {OPERATOR_VERIFICATION, SETTINGS_ROUTE}
+                    route in AUTH_ROUTES or route in {OPERATOR_VERIFICATION, SETTINGS_ROUTE, "/deriv/snapshot"}
                     or (route in TRAINING_CONTROLS and os.environ["AUTO_TRAINING_TRADING"] == "1")
                 ))
             ):

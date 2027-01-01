@@ -6,7 +6,7 @@ import { COLORS } from '../theme/colors';
 import { APP_CONFIG } from '../config/env';
 import { backendApi, getErrorMessage, isUnauthorizedError } from '../services/trading/backendApi';
 import type {
-  BackendHealth, DashboardSummary, ExecutionSetting, RecordedSignal, RecordedTrade, TelegramStatus, TrainingSlot,
+  BackendHealth, DashboardSummary, DerivDemoStatus, ExecutionSetting, RecordedSignal, RecordedTrade, TelegramStatus, TrainingSlot,
 } from '../services/trading/backendApi';
 import { createLiveStreamService, type ConnectionStatus } from '../services/trading/liveStreamService';
 
@@ -33,6 +33,8 @@ type Snapshot = {
   trades: RecordedTrade[];
   telegram: TelegramStatus;
   slots: TrainingSlot[] | null;
+  deriv: (DerivDemoStatus & {loadedAt: number}) | null;
+  derivFeedAvailable: boolean;
   loadedAt: number;
 };
 
@@ -186,14 +188,17 @@ export const DashboardScreen: React.FC = () => {
       if (revision === refreshRevision.current) setConnected(false);
       throw error;
     }
-    const [summary, signals, trades, telegram, slots] = await Promise.all([
+    const [summary, signals, trades, telegram, slots, deriv] = await Promise.all([
       backendApi.getDashboardSummary(), backendApi.getSignals(),
       backendApi.getTrades(), backendApi.getTelegramStatus(), backendApi.getTrainingSlots(),
+      backendApi.getDerivStatus().catch(() => null),
     ]);
     if (revision === refreshRevision.current) {
       setConnected(true);
       setRefreshError(false);
-      setData({health, summary, signals, trades, telegram, slots, loadedAt: Date.now() / 1000});
+      const loadedAt = Date.now() / 1000;
+      setData((previous) => ({health, summary, signals, trades, telegram, slots, loadedAt,
+        deriv: deriv ? {...deriv, loadedAt} : previous?.deriv ?? null, derivFeedAvailable: deriv !== null}));
     }
   }, []);
 
@@ -340,6 +345,12 @@ export const DashboardScreen: React.FC = () => {
       return <Card title="Backend data"><span className="muted">{busy ?? 'Dashboard data is unavailable. Use Refresh to try again.'}</span></Card>;
     }
     const { counts, performance, risk } = summary;
+    const deriv = data.deriv?.snapshot;
+    const derivAge = deriv && data.deriv
+      ? data.deriv.server_ts - deriv.heartbeat_ts + Math.max(0, now - data.deriv.loadedAt) : null;
+    const derivStale = Boolean(data.deriv && derivAge !== null && derivAge > data.deriv.stale_after_seconds);
+    const derivFeedUnavailable = !data.derivFeedAvailable || stale;
+
     switch (panel) {
       case 'Signals':
         return <>
@@ -360,7 +371,22 @@ export const DashboardScreen: React.FC = () => {
         )) : <Card title="Signal history"><span className="muted">No recorded signals match these filters.</span></Card>}
         </>;
       case 'Trades':
-        return data.trades.length ? data.trades.map((trade) => (
+        return <>
+        <Card title="Deriv Demo settlements">
+          {deriv && (derivStale || derivFeedUnavailable) && <p className="muted">Last received settlements · live updates unavailable</p>}
+          {deriv?.settled_trades.length ? deriv.settled_trades.map((trade) => (
+            <div className="delivery" key={trade.entry_ts}>
+              <Detail label={`${trade.symbol} · ${trade.direction}`} value={trade.profit_cents > 0 ? 'Won' : trade.profit_cents < 0 ? 'Lost' : 'Break-even'} />
+              <Detail label="Planned entry" value={timestamp(trade.entry_ts)} />
+              <Detail label="Expiry" value={trade.expiry_seconds + ' seconds'} />
+              <Detail label="Demo stake" value={money(trade.stake_cents / 100)} />
+              <Detail label="Confirmed settlement P/L" value={money(trade.profit_cents / 100)} />
+              <Detail label="Entry type" value={trade.source === 'test' ? 'One-off demo test' : 'Strategy'} />
+            </div>
+          )) : <span className="muted">{derivFeedUnavailable ? 'Deriv demo feed unavailable.'
+            : deriv ? 'No confirmed Deriv demo settlements in the latest snapshot.' : 'Waiting for the first Deriv demo update.'}</span>}
+        </Card>
+        {data.trades.length ? data.trades.map((trade) => (
           <Card key={trade.signal + ':' + trade.level} title={(trade.pair ?? 'Unknown asset') + ' · ' + (trade.direction ?? 'N/A')}>
             <Detail label="Order category" value={trade.position_id ? 'Broker-confirmed demo order' : 'Reservation or unconfirmed submission'} />
             <Detail label="Execution status" value={trade.order_status} />
@@ -372,10 +398,25 @@ export const DashboardScreen: React.FC = () => {
             <Detail label="Settlement" value={trade.order_status === 'SETTLED' && trade.position_id ? trade.result : 'Pending or unavailable'} />
             <Detail label="Settled P/L" value={money(trade.order_status === 'SETTLED' && trade.position_id ? trade.profit : null)} />
           </Card>
-        )) : <Card title="Trade history"><span className="muted">No demo orders or reservations have been recorded. Paper signals appear in Signal history.</span></Card>;
+        )) : <Card title="IQ Option trade history"><span className="muted">No demo orders or reservations have been recorded. Paper signals appear in Signal history.</span></Card>}
+        </>;
       case 'System': {
         const scanner = summary.signal_scanner;
-        return <Card title="System health">
+        const derivPhase = deriv?.phase === 'scanning' ? 'Evaluating slot'
+          : deriv?.phase === 'settlement' ? 'Checking settlement' : 'Waiting for next scheduled scan';
+        return <>
+        <Card title="Deriv Demo worker">
+          <Detail label="Worker status" value={derivFeedUnavailable ? 'Feed unavailable' : !deriv
+            ? 'Awaiting heartbeat' : derivStale ? 'Stale heartbeat' : 'Running · ' + derivPhase} />
+          <Detail label="Account mode" value={deriv ? 'USD Demo' : 'Unverified'} />
+          <Detail label="Last heartbeat" value={timestamp(deriv?.heartbeat_ts)} />
+          <Detail label="Next planned entry" value={derivStale || derivFeedUnavailable ? 'Unavailable' : timestamp(deriv?.next_entry_ts)} />
+          {deriv?.last_slot && <Detail label="Latest slot" value={deriv.last_slot.status.replaceAll('_', ' ')
+            + ' · ' + timestamp(deriv.last_slot.entry_ts)} />}
+          <Detail label="Emergency stop at last heartbeat" value={deriv ? deriv.emergency_stopped ? 'Active' : 'Clear' : 'Unavailable'} />
+          <Detail label="Unresolved demo orders" value={deriv?.unresolved_orders ?? 'Unavailable'} />
+        </Card>
+        <Card title="System health">
           <Detail label="Backend" value={health.status === 'ok' ? 'Healthy' : 'Degraded'} />
           <Detail label="NTP clock" value={health.ntp_ok ? 'Synchronized' : health.ntp_error ?? 'Unsynchronized'} />
           <Detail label="Signal scanner" value={scanner?.status ?? 'Unavailable'} />
@@ -401,7 +442,8 @@ export const DashboardScreen: React.FC = () => {
           <Detail label="Timeframes" value={timeframes} />
           <Detail label="Next scan opens" value={timestamp(nextScan)} />
           <Detail label="Next planned entry" value={timestamp(nextEntry)} />
-        </Card>;
+        </Card>
+        </>;
       }
       case 'Risk':
         return <>

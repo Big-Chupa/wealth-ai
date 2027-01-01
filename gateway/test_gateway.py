@@ -14,6 +14,9 @@ def test_unconfigured_gateway_and_excluded_routes(monkeypatch):
         assert response.headers["cache-control"] == "no-store"
         assert browser.post("/api/demo-test/execute").status_code == 404
         assert browser.post("/api/signals/scan").status_code == 404
+        assert browser.post("/api/deriv/snapshot").status_code == 503
+        assert browser.get("/api/deriv/snapshot").status_code == 404
+        assert browser.get("/api/deriv/status").status_code == 503
         assert browser.post("/api/training/settings", json={"setting": "stake", "amount": 8}).status_code == 503
         assert browser.get("/api/training/settings").status_code == 404
         assert browser.get("/api/auth/login").status_code == 404
@@ -59,3 +62,19 @@ def test_session_query_and_stream_forwarding(monkeypatch):
     assert requests[1].headers["cookie"] == "wealth_ai_session=fixture"
     assert requests[1].headers["last-event-id"] == "123"
     assert "x-forwarded-for" not in requests[1].headers
+
+
+def test_feed_credential_is_forwarded_only_to_the_snapshot_route(monkeypatch):
+    monkeypatch.setenv("WEALTH_AI_UPSTREAM_ORIGIN", "https://training.example.invalid")
+    requests = []
+
+    def upstream(request):
+        requests.append(request)
+        return httpx.Response(204)
+
+    for method, path in (("POST", "/api/deriv/snapshot"), ("GET", "/api/deriv/status")):
+        mock_backend = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
+        with patch("main.httpx.AsyncClient", return_value=mock_backend), TestClient(app) as browser:
+            assert browser.request(method, path, headers={"authorization": "Bearer test-feed"}).status_code == 204
+    assert requests[0].headers["authorization"] == "Bearer test-feed"
+    assert "authorization" not in requests[1].headers

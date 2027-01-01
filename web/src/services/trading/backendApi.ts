@@ -67,6 +67,30 @@ export interface RecordedTrade {
   profit: number | null;
 }
 
+export interface DerivDemoStatus {
+  server_ts: number;
+  stale_after_seconds: number;
+  snapshot: {
+    account_mode: 'DEMO';
+    currency: 'USD';
+    heartbeat_ts: number;
+    phase: 'waiting' | 'scanning' | 'settlement';
+    emergency_stopped: boolean;
+    next_entry_ts: number;
+    last_slot: {entry_ts: number; status: string; source: 'strategy' | 'test'} | null;
+    unresolved_orders: number;
+    settled_trades: {
+      entry_ts: number;
+      symbol: string;
+      direction: 'BUY' | 'SELL';
+      expiry_seconds: number;
+      stake_cents: number;
+      profit_cents: number;
+      source: 'strategy' | 'test';
+    }[];
+  } | null;
+}
+
 export interface DashboardSummary {
   can_operate?: boolean;
   auth_required?: boolean;
@@ -199,6 +223,8 @@ export const backendApi = {
     (await apiClient.get<{signals: RecordedSignal[]}>('/signals/latest', { params: { limit: 100 } })).data.signals,
   getTrades: async () =>
     (await apiClient.get<{trades: RecordedTrade[]}>('/trades')).data.trades,
+  getDerivStatus: async () =>
+    (await apiClient.get<DerivDemoStatus>('/deriv/status', {timeout: 5000})).data,
   getTelegramStatus: async () =>
     (await apiClient.get<TelegramStatus>('/telegram/status')).data,
   verifyBroker: async () =>

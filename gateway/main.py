@@ -10,11 +10,11 @@ app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 # Match the existing Caddy allowlist. Authorization still belongs to FastAPI.
 READ_ROUTES = frozenset({
     "health", "dashboard/summary", "signals/latest", "training/slots",
-    "trades", "telegram/status", "stream",
+    "trades", "telegram/status", "stream", "deriv/status",
 })
 WRITE_ROUTES = frozenset({
     "auth/login", "auth/logout", "training/stop", "training/stop/clear", "training/settings",
-    "market-data/check", "demo-test/verify", "telegram/report",
+    "market-data/check", "demo-test/verify", "telegram/report", "deriv/snapshot",
 })
 REQUEST_HEADERS = {
     "accept", "content-type", "cookie", "origin", "last-event-id", "x-wealth-ai-web",
@@ -51,6 +51,8 @@ async def forward(request: Request, route: str = ""):
 
     target = origin.copy_with(path=f"/api/{route}", query=request.scope["query_string"])
     headers = [(key, value) for key, value in request.headers.items() if key in REQUEST_HEADERS]
+    if route == "deriv/snapshot" and (authorization := request.headers.get("authorization")):
+        headers.append(("authorization", authorization))
     client = httpx.AsyncClient(timeout=httpx.Timeout(65, connect=5), follow_redirects=False)
     try:
         upstream_request = client.build_request(
