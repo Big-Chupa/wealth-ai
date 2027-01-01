@@ -23,7 +23,9 @@ function panelFromLocation() {
 }
 
 function timestamp(value?: number | null) {
-  return value == null ? 'Unavailable' : new Date((value + 3600) * 1000).toISOString().slice(0, 19).replace('T', ' ') + ' WAT';
+  if (typeof value !== 'number' || !Number.isFinite(value)) return 'Unavailable';
+  const date = new Date((value + 3600) * 1000);
+  return Number.isNaN(date.getTime()) ? 'Unavailable' : date.toISOString().slice(0, 19).replace('T', ' ') + ' WAT';
 }
 
 function money(cents: number) {

@@ -249,10 +249,18 @@ export const backendApi = {
     (await apiClient.get<{signals: RecordedSignal[]}>('/signals/latest', { params: { limit: 100 } })).data.signals,
   getTrades: async () =>
     (await apiClient.get<{trades: RecordedTrade[]}>('/trades')).data.trades,
-  getDerivStatus: async (signal?: AbortSignal) =>
-    (await apiClient.get<DerivDemoStatus>('/deriv/status', {timeout: 8000, signal})).data,
-  getDerivTelegramStatus: async (signal?: AbortSignal) =>
-    (await apiClient.get<DerivTelegramStatus>('/deriv/telegram', {timeout: 5000, signal})).data,
+  getDerivStatus: async (signal?: AbortSignal) => {
+    const {data} = await apiClient.get<DerivDemoStatus>('/deriv/status', {timeout: 8000, signal});
+    if (!Number.isFinite(data?.server_ts) || !Number.isFinite(data?.stale_after_seconds) || (
+      data.snapshot !== null && (data.snapshot?.account_mode !== 'DEMO' || !Array.isArray(data.snapshot.settled_trades))
+    )) throw new Error('The Deriv demo feed returned an invalid response.');
+    return data;
+  },
+  getDerivTelegramStatus: async (signal?: AbortSignal) => {
+    const {data} = await apiClient.get<DerivTelegramStatus>('/deriv/telegram', {timeout: 5000, signal});
+    if (!Array.isArray(data?.deliveries)) throw new Error('The Deriv Telegram feed returned an invalid response.');
+    return data;
+  },
   sendDerivTelegramReport: async (session_start_ts: number) =>
     (await apiClient.post<{message_id: number}>('/deriv/telegram/report',
       {session_start_ts, confirm_client_delivery: true}, {timeout: 35000})).data,
