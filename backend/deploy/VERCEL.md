@@ -10,12 +10,13 @@ as before and does not need a build-time backend URL.
 
 For deployments approved to reach the separate backend, set the server-side
 `WEALTH_AI_UPSTREAM_ORIGIN` variable in Vercel. Only the gateway reads it at
-runtime. Use a trusted HTTPS origin without a path. The gateway forwards
-only the routes in the Caddy allowlist and
-preserves the `/api` prefix for the upstream Caddy proxy. Until configured,
-allowed API routes return an explicit 503. Configure dashboard authentication
-on the upstream backend before connecting the gateway. The trading engine,
-scheduler, secrets and SQLite stay on the always-on host.
+runtime. Use a trusted HTTPS origin without a path. The public gateway serves
+the dashboard login and logout, Deriv demo status, the authenticated worker
+snapshot feed and Deriv Telegram reporting. It preserves the `/api` prefix for
+the Wispbyte receiver. Until configured, allowed API routes return an explicit
+503. Configure dashboard authentication on the upstream backend before
+connecting the gateway. The Deriv worker and its journal stay on the
+always-on worker host.
 
 The browser and the gateway do not call any private Vercel service. There
 are no Vercel service bindings. Test from the repository root with

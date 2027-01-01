@@ -9,7 +9,7 @@ from main import app
 def test_unconfigured_gateway_and_excluded_routes(monkeypatch):
     monkeypatch.delenv("WEALTH_AI_UPSTREAM_ORIGIN", raising=False)
     with TestClient(app) as browser:
-        response = browser.get("/api/health")
+        response = browser.get("/api/deriv/status")
         assert response.status_code == 503
         assert response.headers["cache-control"] == "no-store"
         assert browser.post("/api/demo-test/execute").status_code == 404
@@ -17,12 +17,15 @@ def test_unconfigured_gateway_and_excluded_routes(monkeypatch):
         assert browser.post("/api/deriv/snapshot").status_code == 503
         assert browser.get("/api/deriv/snapshot").status_code == 404
         assert browser.get("/api/deriv/status").status_code == 503
-        assert browser.post("/api/training/settings", json={"setting": "stake", "amount": 8}).status_code == 503
+        assert browser.post("/api/training/settings", json={"setting": "stake", "amount": 8}).status_code == 404
+        assert browser.post("/api/telegram/report").status_code == 404
+        assert browser.get("/api/dashboard/summary").status_code == 404
+        assert browser.get("/api/stream").status_code == 404
         assert browser.get("/api/training/settings").status_code == 404
         assert browser.get("/api/auth/login").status_code == 404
 
 
-def test_session_query_and_stream_forwarding(monkeypatch):
+def test_session_and_deriv_status_forwarding(monkeypatch):
     origin = "https://training.example.invalid"
     monkeypatch.setenv("WEALTH_AI_UPSTREAM_ORIGIN", origin)
     requests = []
@@ -37,8 +40,7 @@ def test_session_query_and_stream_forwarding(monkeypatch):
                 ("set-cookie", "another=fixture; Secure; HttpOnly"),
                 ("cache-control", "public"),
             ])
-        return httpx.Response(200, content=b"data: {}\n\n",
-                              headers={"content-type": "text/event-stream"})
+        return httpx.Response(200, json={"snapshot": None})
 
     mock_backend = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
     with patch("main.httpx.AsyncClient", return_value=mock_backend):
@@ -51,16 +53,15 @@ def test_session_query_and_stream_forwarding(monkeypatch):
     mock_backend = httpx.AsyncClient(transport=httpx.MockTransport(upstream))
     with patch("main.httpx.AsyncClient", return_value=mock_backend):
         with TestClient(app) as browser:
-            stream = browser.get("/api/stream?client=web%20dashboard", headers={
-                "cookie": "wealth_ai_session=fixture", "last-event-id": "123",
+            status = browser.get("/api/deriv/status?client=web%20dashboard", headers={
+                "cookie": "wealth_ai_session=fixture",
                 "x-forwarded-for": "192.0.2.1",
             })
-            assert stream.headers["content-type"] == "text/event-stream"
-            assert stream.text == "data: {}\n\n"
+            assert status.headers["content-type"] == "application/json"
+            assert status.json() == {"snapshot": None}
 
-    assert str(requests[1].url) == f"{origin}/api/stream?client=web%20dashboard"
+    assert str(requests[1].url) == f"{origin}/api/deriv/status?client=web%20dashboard"
     assert requests[1].headers["cookie"] == "wealth_ai_session=fixture"
-    assert requests[1].headers["last-event-id"] == "123"
     assert "x-forwarded-for" not in requests[1].headers
 
 

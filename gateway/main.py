@@ -7,17 +7,11 @@ from starlette.responses import JSONResponse, StreamingResponse
 
 app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 
-# Match the existing Caddy allowlist. Authorization still belongs to FastAPI.
-READ_ROUTES = frozenset({
-    "health", "dashboard/summary", "signals/latest", "training/slots",
-    "trades", "telegram/status", "stream", "deriv/status", "deriv/telegram",
-})
-WRITE_ROUTES = frozenset({
-    "auth/login", "auth/logout", "training/stop", "training/stop/clear", "training/settings",
-    "market-data/check", "demo-test/verify", "telegram/report", "deriv/snapshot", "deriv/telegram/report",
-})
+# The public application uses Deriv Demo and shared dashboard authentication.
+READ_ROUTES = frozenset({"deriv/status", "deriv/telegram"})
+WRITE_ROUTES = frozenset({"auth/login", "auth/logout", "deriv/snapshot", "deriv/telegram/report"})
 REQUEST_HEADERS = {
-    "accept", "content-type", "cookie", "origin", "last-event-id", "x-wealth-ai-web",
+    "accept", "content-type", "cookie", "origin", "x-wealth-ai-web",
 }
 RESPONSE_HEADERS = {"content-type", "set-cookie", "retry-after", "www-authenticate"}
 
